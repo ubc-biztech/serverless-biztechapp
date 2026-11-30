@@ -8,6 +8,13 @@ import { configuredEvent, removeSocketConnection } from "./helpers";
 import { SOCKETS_TABLE } from "./repos/tables";
 import { TradeStatus, type BtxTrade } from "./types";
 
+const SOCKET_DELIVERY_BATCH_SIZE = 10;
+
+// Reuse the HTTP connection pool across warm Lambda invocations.
+const socketClient = new ApiGatewayManagementApiClient({
+  endpoint: process.env.WS_API_ENDPOINT
+});
+
 export async function publishMarketUpdate(data: Record<string, unknown>) {
   await publish({ type: "MARKET_UPDATE", data });
 }
@@ -27,39 +34,35 @@ export async function publishTrade(trade: BtxTrade) {
 async function publish(message: Record<string, unknown>) {
   // A failed notification must never turn a committed trade into a failed trade.
   try {
+    const eventId = configuredEvent();
     const { Items = [] } = await docClient.send(
       new QueryCommand({
         TableName: SOCKETS_TABLE,
         IndexName: "byEvent",
         KeyConditionExpression: "eventId = :value",
-        ExpressionAttributeValues: { ":value": configuredEvent() }
+        ExpressionAttributeValues: { ":value": eventId }
       })
     );
-    const client = new ApiGatewayManagementApiClient({
-      endpoint: process.env.WS_API_ENDPOINT
-    });
-    await Promise.all(
-      Items.filter((socket) => socket.eventId === configuredEvent()).map(
-        async (socket) => {
+    const sockets = Items.filter((socket) => socket.eventId === eventId);
+    const data = Buffer.from(JSON.stringify(message));
+    for (let start = 0; start < sockets.length; start += SOCKET_DELIVERY_BATCH_SIZE) {
+      const batch = sockets.slice(start, start + SOCKET_DELIVERY_BATCH_SIZE);
+      const results = await Promise.allSettled(
+        batch.map(async ({ connectionId }) => {
           try {
-            await client.send(
-              new PostToConnectionCommand({
-                ConnectionId: socket.connectionId,
-                Data: Buffer.from(JSON.stringify(message))
-              })
+            await socketClient.send(
+              new PostToConnectionCommand({ ConnectionId: connectionId, Data: data })
             );
           } catch (error) {
-            if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 410) {
-              await removeSocketConnection({
-                connectionId: socket.connectionId
-              });
-            } else {
-              console.error("BTX socket delivery failed", error);
-            }
+            if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode !== 410) throw error;
+            await removeSocketConnection({ connectionId });
           }
-        }
-      )
-    );
+        })
+      );
+      for (const result of results) {
+        if (result.status === "rejected") console.error("BTX socket delivery failed", result.reason);
+      }
+    }
   } catch (error) {
     console.error("BTX notification failed", error);
   }
