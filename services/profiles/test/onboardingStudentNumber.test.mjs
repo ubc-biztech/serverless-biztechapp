@@ -12,6 +12,13 @@ const mocks = {
     export const filterPublicProfileFields = () => {};
     export const updateProfileFromMembershipData = async () => {};
     export const createProfile = async () => ({ statusCode: 201 });
+    export const withoutResumeStorageKey = () => {};
+  `,
+  "./resume.js": `
+    export const finalizeResumeUpload = async () => {};
+    export const issueResumeUpload = async () => {};
+    export const signResumeDownload = async () => {};
+    export class ResumeError extends Error {}
   `,
   "human-id": "export const humanId = () => 'test-profile';",
   "@aws-sdk/client-s3": "export class S3Client {} export class PutObjectCommand {}",

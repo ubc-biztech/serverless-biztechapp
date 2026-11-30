@@ -22,6 +22,8 @@ provider:
     ENVIRONMENT: ${file(../../config.${self:provider.stage}.json):ENVIRONMENT}
     NODE_ENV: ${env:NODE_ENV}
     PROFILE_BUCKET: biztech-profile-pictures
+    RESUME_BUCKET:
+      Ref: ProfileResumeBucket
   apiGateway:
     restApiId: !ImportValue ${self:provider.stage}-ExtApiGatewayRestApiId
     restApiRootResourceId: !ImportValue ${self:provider.stage}-ExtApiGatewayRestApiRootResourceId
@@ -44,6 +46,13 @@ provider:
     - Effect: Allow
       Action: dynamodb:ConditionCheckItem
       Resource: "arn:aws:dynamodb:${aws:region}:${aws:accountId}:table/biztechUsers${self:provider.environment.ENVIRONMENT}"
+    - Effect: Allow
+      Action:
+        - s3:GetObject
+        - s3:PutObject
+      Resource:
+        - Fn::Join: ["", [Fn::GetAtt: [ProfileResumeBucket, Arn], "/pending/*"]]
+        - Fn::Join: ["", [Fn::GetAtt: [ProfileResumeBucket, Arn], "/resumes/*"]]
 
 custom: ${file(../../serverless.common.yml):custom}
 
@@ -124,6 +133,26 @@ functions:
           authorizer:
             type: COGNITO_USER_POOLS
             authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+  createResumeUploadUrl:
+    handler: handler.createResumeUploadUrl
+    events:
+      - http:
+          path: profiles/user/resume/upload-url
+          method: post
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+  saveResume:
+    handler: handler.saveResume
+    events:
+      - http:
+          path: profiles/user/resume
+          method: post
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
   createProfilePicUploadUrl:
     handler: handler.createProfilePicUploadUrl
     events:
@@ -148,3 +177,42 @@ functions:
           authorizer:
             type: COGNITO_USER_POOLS
             authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
+resources:
+  Conditions:
+    ProfileResumesInProduction:
+      Fn::Equals: ["${self:provider.stage}", "prod"]
+  Resources:
+    ProfileResumeBucket:
+      Type: AWS::S3::Bucket
+      DeletionPolicy: Retain
+      UpdateReplacePolicy: Retain
+      Properties:
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+        OwnershipControls:
+          Rules:
+            - ObjectOwnership: BucketOwnerEnforced
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins:
+                Fn::If:
+                  - ProfileResumesInProduction
+                  - ["https://app.ubcbiztech.com"]
+                  - ["http://localhost:3000", "https://dev.app.ubcbiztech.com"]
+              AllowedMethods: [PUT]
+              AllowedHeaders: [Content-Type, If-None-Match]
+              MaxAge: 300
+        LifecycleConfiguration:
+          Rules:
+            - Id: ExpireUnfinishedResumeUploads
+              Status: Enabled
+              Prefix: pending/
+              ExpirationInDays: 1

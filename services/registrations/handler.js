@@ -8,8 +8,11 @@ import { isEmpty, isValidEmail } from "../../lib/utils";
 import {
   EVENTS_TABLE,
   MEMBERS_TABLE,
+  PROFILES_TABLE,
+  USERS_TABLE,
   USER_REGISTRATIONS_TABLE
 } from "../../constants/tables";
+import { guardProfilePhone, normalizeProfileContact } from "../profiles/contact.js";
 import SESEmailService from "./EmailService/SESEmailService";
 import awsConfig from "../../lib/config";
 import { REGISTRATION_STATUS, STATUS_FIELD } from "./constants";
@@ -83,7 +86,7 @@ export async function updateHelper(
   email,
   fname,
   isAcceptancePayment = false,
-  { existingEvent, batchCapacity } = {}
+  { existingEvent, batchCapacity, blueprint } = {}
 ) {
   const {
     eventID,
@@ -96,9 +99,6 @@ export async function updateHelper(
 
   // Normalize email to lowercase
   const normalizedEmail = email.toLowerCase();
-
-  console.log(data);
-  console.log("CloudWatch debugging purposes");
 
   // for the QR code, we pass this to SendGrid
   const id = `${normalizedEmail};${eventIDAndYear};${fname}`;
@@ -212,7 +212,8 @@ export async function updateHelper(
     data,
     normalizedEmail,
     eventIDAndYear,
-    createNew
+    createNew,
+    blueprint
   );
 
   if (batchCapacity && dynamicRegistrationStatus) {
@@ -246,7 +247,7 @@ export async function updateHelper(
 
 function removeDefaultKeys(data) {
   const formResponse = data;
-  const ignoreKeys = ["eventID", "year", "email"];
+  const ignoreKeys = ["eventID", "year", "email", "blueprintContact"];
 
   Object.keys(formResponse).forEach(function (key) {
     if (ignoreKeys.includes(key)) delete formResponse[key];
@@ -260,7 +261,8 @@ async function createRegistration(
   data,
   email,
   eventIDAndYear,
-  createNew
+  createNew,
+  blueprint
 ) {
   try {
     const formResponse = removeDefaultKeys(data);
@@ -268,6 +270,7 @@ async function createRegistration(
     const updateObject = {
       ...formResponse
     };
+    if (blueprint) updateObject.blueprintContact = blueprint.contact;
 
     if (registrationStatus !== undefined) updateObject.registrationStatus = registrationStatus;
 
@@ -317,7 +320,38 @@ async function createRegistration(
       ConditionExpression: conditionExpression
     };
 
-    const res = await db.updateDBCustom(params);
+    let res;
+    if (blueprint) {
+      const { ReturnValues, ...registrationUpdate } = params;
+      const profileUpdate = {
+        TableName: PROFILES_TABLE,
+        Key: { compositeID: `PROFILE#${blueprint.profileID}`, type: "PROFILE" },
+        UpdateExpression: "SET phoneNumber = :phone, allowSmsNotifications = :sms, updatedAt = :timestamp, smsConsentUpdatedAt = :timestamp, smsConsentSource = :source",
+        ExpressionAttributeNames: {},
+        ExpressionAttributeValues: {
+          ":phone": blueprint.contact.phoneNumber,
+          ":sms": blueprint.contact.allowSmsNotifications,
+          ":timestamp": Date.now(),
+          ":source": "blueprint"
+        },
+        ConditionExpression: "attribute_exists(compositeID)"
+      };
+      guardProfilePhone(profileUpdate, blueprint.profile);
+      await db.writeMultiple([
+        { Update: { ...registrationUpdate, TableName: USER_REGISTRATIONS_TABLE } },
+        { Update: profileUpdate },
+        {
+          ConditionCheck: {
+            TableName: USERS_TABLE,
+            Key: { id: email },
+            ConditionExpression: "profileID = :profileID",
+            ExpressionAttributeValues: { ":profileID": blueprint.profileID }
+          }
+        }
+      ]);
+    } else {
+      res = await db.updateDBCustom(params);
+    }
     const applicationOnly = Boolean(applicationStatus) && registrationStatus === undefined;
     let message = `User with email ${email} successfully registered (through update) to status '${registrationStatus}'!`;
     let statusCode = 200;
@@ -411,9 +445,21 @@ export async function sendEmail(
   }
 }
 
-export const post = async (event, ctx, callback) => {
+async function submitRegistration(event, { blueprintAttendee = false, manualAdmin = false } = {}) {
   try {
-    const data = JSON.parse(event.body);
+    let data;
+    try {
+      data = JSON.parse(event.body);
+    } catch {
+      return helpers.createResponse(400, { message: "Invalid registration request." });
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return helpers.createResponse(400, { message: "Invalid registration request." });
+    }
+    if (blueprintAttendee) data.email = event.auth.email;
+    if (typeof data.email !== "string") {
+      return helpers.createResponse(400, { message: "Invalid email." });
+    }
     // Normalize email to lowercase
     data.email = data.email.toLowerCase();
 
@@ -436,7 +482,7 @@ export const post = async (event, ctx, callback) => {
         required: true,
         type: "string"
       }
-    });
+    }, blueprintAttendee ? (message) => helpers.inputError(message) : undefined);
 
     // Check if event exists first
     const eventExists = await db.getOne(data.eventID, EVENTS_TABLE, {
@@ -449,12 +495,72 @@ export const post = async (event, ctx, callback) => {
       });
     }
 
+    const isBlueprint = eventExists.registrationFormKey === "blueprint-2027";
+    if (isBlueprint && !blueprintAttendee && !manualAdmin && data.isPartner !== true) {
+      return helpers.createResponse(403, { message: "Use the signed-in BluePrint attendee form to register." });
+    }
+
+    let blueprint;
+    if (blueprintAttendee) {
+      if (!isBlueprint) {
+        return helpers.createResponse(400, { message: "This is not a BluePrint attendee event." });
+      }
+      let contact;
+      try {
+        contact = normalizeProfileContact(data.blueprintContact ?? {});
+      } catch (error) {
+        return helpers.createResponse(400, { message: error.message });
+      }
+      if (!contact.phoneNumber || typeof data.blueprintContact?.allowSmsNotifications !== "boolean") {
+        return helpers.createResponse(400, { message: "Provide a phone number and SMS preference." });
+      }
+
+      const user = await db.getOne(data.email, USERS_TABLE);
+      const profileID = user?.profileID;
+      const profile = profileID && await db.getOneCustom({
+        TableName: PROFILES_TABLE + (process.env.ENVIRONMENT || ""),
+        Key: { compositeID: `PROFILE#${profileID}`, type: "PROFILE" },
+        ConsistentRead: true
+      });
+      if (!profile) {
+        return helpers.createResponse(409, { message: "Finish setting up your BizTech profile before registering." });
+      }
+      blueprint = { profileID, profile, contact };
+
+      const dynamicResponses = data.dynamicResponses ?? {};
+      const useResume = dynamicResponses.bp_resume_consent === "Yes" &&
+        Boolean(profile.resume?.key || profile.resumeURL);
+      const requiresPayment = !event.auth.isAdmin &&
+        (eventExists.pricing?.members > 0 || eventExists.pricing?.nonMembers > 0);
+      data = {
+        email: data.email,
+        eventID: data.eventID,
+        year: data.year,
+        fname: data.fname,
+        studentId: user.studentId,
+        basicInformation: data.basicInformation,
+        registrationStatus: requiresPayment ? REGISTRATION_STATUS.INCOMPLETE : REGISTRATION_STATUS.REGISTERED,
+        applicationStatus: eventExists.isApplicationBased ? "reviewing" : "",
+        isPartner: false,
+        points: 0,
+        dynamicResponses: {
+          bp_areas_of_interest: dynamicResponses.bp_areas_of_interest ?? "",
+          ...(typeof dynamicResponses.bp_exec_referral === "string" && {
+            bp_exec_referral: dynamicResponses.bp_exec_referral
+          }),
+          bp_resume_consent: useResume ? "Yes" : "No",
+          ...(useResume && { bp_resume: "Saved on profile" })
+        }
+      };
+    }
+
+    const options = { existingEvent: eventExists, blueprint };
     const existingReg = await db.getOne(data.email, USER_REGISTRATIONS_TABLE, {
       "eventID;year": `${data.eventID};${data.year}`
     });
     if (existingReg) {
       if (existingReg.registrationStatus === REGISTRATION_STATUS.INCOMPLETE) {
-        await updateHelper(data, false, data.email, data.fname);
+        await updateHelper(data, false, data.email, data.fname, false, options);
         return helpers.createResponse(200, {
           message: "Redirect to link",
           url: existingReg.checkoutLink
@@ -465,7 +571,7 @@ export const post = async (event, ctx, callback) => {
         });
       }
     } else {
-      return await updateHelper(data, true, data.email, data.fname);
+      return await updateHelper(data, true, data.email, data.fname, false, options);
     }
   } catch (err) {
     console.error(err);
@@ -480,7 +586,15 @@ export const post = async (event, ctx, callback) => {
       message: (err && err.message) || "Internal server error"
     });
   }
-};
+}
+
+export const post = (event) => submitRegistration(event);
+export const postBlueprintAttendee = protect(Access.USER, (event) =>
+  submitRegistration(event, { blueprintAttendee: true })
+);
+export const postForAdmin = protect(Access.ADMIN, (event) =>
+  submitRegistration(event, { manualAdmin: true })
+);
 
 export const createPartnerRegistrations = protect(Access.ADMIN, async (event, ctx, callback) => {
   try {
@@ -866,10 +980,22 @@ export const get = async (event, ctx, callback) => {
       );
     }
 
-    return helpers.createResponse(200, {
+    const response = helpers.createResponse(200, {
       size: registrations.length,
-      data: registrations
+      data: registrations.map(({ blueprintContact, ...registration }) => {
+        if (!blueprintContact || !event.auth?.isAdmin) return registration;
+        return {
+          ...registration,
+          dynamicResponses: {
+            ...registration.dynamicResponses,
+            bp_phone_number: blueprintContact.phoneNumber,
+            bp_sms_notifications: blueprintContact.allowSmsNotifications ? "Yes" : "No"
+          }
+        };
+      })
     });
+    if (event.auth?.isAdmin) response.headers["Cache-Control"] = "no-store";
+    return response;
   } catch (err) {
     console.error("Error in get handler:", err);
     if (err && err.statusCode && err.body) {
@@ -881,6 +1007,8 @@ export const get = async (event, ctx, callback) => {
     });
   }
 };
+
+export const getForAdmin = protect(Access.ADMIN, get);
 
 // (used for testing)
 export const del = protect(Access.USER, async (event, ctx, callback) => {

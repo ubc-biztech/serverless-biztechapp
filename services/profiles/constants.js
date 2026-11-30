@@ -35,3 +35,11 @@ export const PROFILE_USER_ATTRIBUTES = Object.freeze({
   major: "major",
   year: "year"
 });
+
+export const PRIVATE_PROFILE_ATTRIBUTES = Object.freeze({
+  phoneNumber: "phoneNumber",
+  allowSmsNotifications: "allowSmsNotifications",
+  smsConsentUpdatedAt: "smsConsentUpdatedAt",
+  smsConsentSource: "smsConsentSource",
+  resume: "resume"
+});

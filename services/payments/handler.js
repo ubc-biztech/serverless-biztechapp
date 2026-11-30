@@ -115,7 +115,6 @@ export const webhook = async (event) => {
         "event-query",
         keyCondition
       );
-      console.log(JSON.stringify(result, null, 2));
 
       if (
         result[0].registrationStatus === "accepted" ||
