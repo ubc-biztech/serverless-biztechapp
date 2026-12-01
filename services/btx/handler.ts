@@ -6,6 +6,7 @@ import {
   BtxError,
   configuredEvent,
   eventEndsAtMs,
+  fundedTeamMembershipAllowed,
   getEventConfig,
   projectIdFromPath,
   removeSocketConnection,
@@ -88,6 +89,7 @@ export const getMarketSnapshot = protect(Access.PUBLIC, async () => {
         phase: config.phase === "PRE_IPO" ? "SEED" : config.phase,
         live: config.phase === "LIVE",
         ipoAt: config.ipoAt,
+        allowFundedTeamMembership: fundedTeamMembershipAllowed(eventId, config),
         lastReset: retryableReset ? undefined : lastReset,
         eventEndsAt,
         projects: rows

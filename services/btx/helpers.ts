@@ -84,6 +84,13 @@ export async function getEventConfig(eventId = configuredEvent()): Promise<BtxEv
   return item;
 }
 
+export function fundedTeamMembershipAllowed(eventId: string, config: BtxEventConfig): boolean {
+  return process.env.ENVIRONMENT === "" &&
+    eventId === "kickstart;2026" && config.projectId === configProjectId(eventId) &&
+    config.phase === "PRE_IPO" && config.ipoAt === null &&
+    config.allowFundedTeamMembership === true;
+}
+
 export const buildMarketPhaseCheck = (config: BtxEventConfig) => {
   const check = db.build.check(BTX_PROJECTS_TABLE, { projectId: config.projectId })
     .if("phase").equals(config.phase)
