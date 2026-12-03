@@ -6,7 +6,12 @@ import {
 } from "../../constants/tables.js";
 import db from "../../lib/db.js";
 import helpers from "../../lib/handlerHelpers.js";
-import { MUTABLE_PROFILE_ATTRIBUTES, TYPES } from "./constants.js";
+import {
+  MUTABLE_PROFILE_ATTRIBUTES,
+  PRIVATE_PROFILE_ATTRIBUTES,
+  TYPES
+} from "./constants.js";
+import { guardProfilePhone } from "./contact.js";
 
 const PROFILE_VIEWABLE_MAP = {
   fname: true,
@@ -57,7 +62,12 @@ const buildProfileItem = (
   viewableMap: PROFILE_VIEWABLE_MAP
 });
 
-export async function createProfile(email, profileType, onboardingData = null) {
+export async function createProfile(
+  email,
+  profileType,
+  onboardingData = null,
+  privateFields = {}
+) {
   const [memberData, userData] = await Promise.all([
     onboardingData
       ? Promise.resolve(onboardingData)
@@ -82,12 +92,10 @@ export async function createProfile(email, profileType, onboardingData = null) {
 
   // Map registration data to profile schema
   const timestamp = new Date().getTime();
-  const profile = buildProfileItem(
-    profileID,
-    profileType,
-    memberData,
-    timestamp
-  );
+  const profile = {
+    ...buildProfileItem(profileID, profileType, memberData, timestamp),
+    ...privateFields
+  };
 
   const updateParams = {
     UpdateExpression: "set profileID = :profileID, updatedAt = :updatedAt",
@@ -118,12 +126,10 @@ export async function createProfile(email, profileType, onboardingData = null) {
     }
   ]);
 
-  const response = helpers.createResponse(201, {
+  return helpers.createResponse(201, {
     message: `Created profile for ${email}`,
-    profile
+    profile: withoutResumeStorageKey(profile)
   });
-
-  return response;
 }
 
 export function buildProfileUpsertParams(
@@ -193,7 +199,9 @@ export function buildProfileUpsertParams(
 export async function updateProfileFromMembershipData(
   profileID,
   memberData,
-  profileType
+  profileType,
+  privateFields = {},
+  previousProfile
 ) {
   const profileFields = {
     firstName: "fname",
@@ -211,22 +219,38 @@ export async function updateProfileFromMembershipData(
     }
   });
 
-  return db.updateDBCustom(
-    buildProfileUpsertParams(profileID, normalizedMemberData, profileType)
+  const params = buildProfileUpsertParams(
+    profileID,
+    normalizedMemberData,
+    profileType
   );
+  for (const [key, value] of Object.entries(privateFields)) {
+    params.ExpressionAttributeNames[`#${key}`] = key;
+    params.ExpressionAttributeValues[`:${key}`] = value;
+    params.UpdateExpression += `, #${key} = :${key}`;
+  }
+  if (previousProfile) {
+    params.ConditionExpression = `(${params.ConditionExpression})`;
+    guardProfilePhone(params, previousProfile);
+  }
+  return db.updateDBCustom(params);
 }
 
 export function filterPublicProfileFields(profile) {
   const publicFields = {};
-  const map = profile.viewableMap;
+  const map = profile.viewableMap || {};
 
-  for (const key in profile) {
-    if (profile.hasOwnProperty(key) && map[key]) {
+  for (const key of Object.keys(profile)) {
+    if (map[key] && !Object.hasOwn(PRIVATE_PROFILE_ATTRIBUTES, key)) {
       publicFields[key] = profile[key];
     }
   }
 
   return publicFields;
+}
+
+export function withoutResumeStorageKey({ resume, ...profile }) {
+  return resume ? { ...profile, resume: { fileName: resume.fileName } } : profile;
 }
 
 /**
@@ -256,7 +280,10 @@ export const buildProfileUpdateParams = (
 
   // Process valid mutable attributes
   Object.keys(updateData).forEach((key) => {
-    if (Object.hasOwn(MUTABLE_PROFILE_ATTRIBUTES, key)) {
+    if (
+      Object.hasOwn(MUTABLE_PROFILE_ATTRIBUTES, key) ||
+      Object.hasOwn(PRIVATE_PROFILE_ATTRIBUTES, key)
+    ) {
       const attrName = `#${key}`;
       const attrValue = `:${key}`;
 

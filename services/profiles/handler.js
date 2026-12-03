@@ -14,8 +14,16 @@ import {
   buildProfileUpdateParams,
   createProfile,
   filterPublicProfileFields,
-  updateProfileFromMembershipData
+  updateProfileFromMembershipData,
+  withoutResumeStorageKey
 } from "./helpers.js";
+import { guardProfilePhone, normalizeProfileContact } from "./contact.js";
+import {
+  finalizeResumeUpload,
+  issueResumeUpload,
+  ResumeError,
+  signResumeDownload
+} from "./resume.js";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { protect, Access } from "../../lib/auth";
@@ -72,20 +80,20 @@ const validateOnboardingData = (data) => {
       required: true,
       type: "string"
     }
-  });
+  }, (message) => helpers.inputError(message));
 
   if (
     !["Yes", "No"].includes(data.internationalStudent) ||
     !["Yes", "No"].includes(data.previousMember)
   ) {
-    throw helpers.inputError("Invalid yes/no onboarding response", data);
+    throw helpers.inputError("Invalid yes/no onboarding response");
   }
 
   if (
     !Array.isArray(data.topics) ||
     data.topics.some((topic) => typeof topic !== "string")
   ) {
-    throw helpers.inputError("topics must be an array of strings", data.topics);
+    throw helpers.inputError("topics must be an array of strings");
   }
 
   if (
@@ -94,15 +102,72 @@ const validateOnboardingData = (data) => {
       !/^\d{0,8}$/.test(data.studentNumber))
   ) {
     throw helpers.inputError(
-      "Student number must contain up to 8 digits, or be left empty",
-      data.studentNumber
+      "Student number must contain up to 8 digits, or be left empty"
     );
   }
 
   if (data.linkedIn !== undefined && typeof data.linkedIn !== "string") {
-    throw helpers.inputError("linkedIn must be a string", data.linkedIn);
+    throw helpers.inputError("linkedIn must be a string");
   }
 };
+
+function readProfileById(profileID) {
+  return db.getOneCustom({
+    TableName: PROFILES_TABLE + (process.env.ENVIRONMENT || ""),
+    Key: { compositeID: `PROFILE#${profileID}`, type: TYPES.PROFILE },
+    ConsistentRead: true
+  });
+}
+
+async function readOwnedProfile(email) {
+  const user = await db.getOne(email, USERS_TABLE);
+  const profile = user?.profileID && await readProfileById(user.profileID);
+  if (!profile) throw helpers.notFoundResponse("Profile", email);
+  return { profile, profileID: user.profileID };
+}
+
+function getContactUpdates(data, profile, source) {
+  let contact;
+  try {
+    contact = normalizeProfileContact(data, profile);
+  } catch (error) {
+    if (error instanceof TypeError) throw helpers.inputError(error.message);
+    throw error;
+  }
+  if (Object.hasOwn(contact, "allowSmsNotifications")) {
+    contact.smsConsentUpdatedAt = Date.now();
+    contact.smsConsentSource = source;
+  }
+  return contact;
+}
+
+function profileResponse(statusCode, body) {
+  const response = helpers.createResponse(statusCode, body);
+  response.headers["Cache-Control"] = "no-store";
+  return response;
+}
+
+function profileErrorResponse(error, fallbackMessage) {
+  if (error instanceof ResumeError) {
+    return helpers.createResponse(error.statusCode, { message: error.message });
+  }
+  if (error?.statusCode && error?.body) return error;
+  console.error(fallbackMessage, error?.name);
+  return helpers.createResponse(500, { message: fallbackMessage });
+}
+
+async function resumeResponseFields(resume) {
+  if (!resume) return {};
+  try {
+    return {
+      resume: { fileName: resume.fileName },
+      resumeURL: await signResumeDownload(resume)
+    };
+  } catch (error) {
+    console.error("Unable to sign profile résumé", error?.name);
+    return { resume: { fileName: resume.fileName }, resumeURL: "" };
+  }
+}
 
 export const create = protect(Access.USER, async (event) => {
   try {
@@ -112,6 +177,18 @@ export const create = protect(Access.USER, async (event) => {
       data.studentNumber = data.studentNumber.trim();
     }
     validateOnboardingData(data);
+
+    const includesContact =
+      data.phoneNumber !== undefined || data.allowSmsNotifications !== undefined;
+    const account = includesContact ? await db.getOne(email, USERS_TABLE) : null;
+    const previousProfile = account?.profileID
+      ? await readProfileById(account.profileID)
+      : null;
+    const contact = getContactUpdates(data, previousProfile ?? {}, "onboarding");
+    const resume = data.resumeUpload === undefined
+      ? null
+      : await finalizeResumeUpload(email, data.resumeUpload);
+    const privateFields = { ...contact, ...(resume ? { resume } : {}) };
 
     const updateResult = await db.updateDB(
       email,
@@ -152,7 +229,9 @@ export const create = protect(Access.USER, async (event) => {
       await updateProfileFromMembershipData(
         user.profileID,
         profileData,
-        profileType
+        profileType,
+        privateFields,
+        includesContact ? (previousProfile ?? {}) : undefined
       );
       await db.updateDB(
         email,
@@ -167,7 +246,7 @@ export const create = protect(Access.USER, async (event) => {
       });
     }
 
-    const response = await createProfile(email, profileType, profileData);
+    const response = await createProfile(email, profileType, profileData, privateFields);
     await db.updateDB(
       email,
       {
@@ -177,9 +256,7 @@ export const create = protect(Access.USER, async (event) => {
     );
     return response;
   } catch (err) {
-    console.error(err);
-    if (err?.statusCode && err?.body) return err;
-    return helpers.createResponse(500, { message: err.message || err });
+    return profileErrorResponse(err, "Unable to save onboarding profile.");
   }
 });
 
@@ -303,6 +380,77 @@ export const createPartialPartnerProfile = async (event) => {
   }
 };
 
+async function writeOwnedProfile(
+  userID,
+  { profile, profileID },
+  updateBody,
+  visibilityUpdates,
+  comparePhone = false
+) {
+  const compositeID = `PROFILE#${profileID}`;
+  const updatedVisibility = Object.keys(visibilityUpdates).length
+    ? {
+      ...profile.viewableMap,
+      ...visibilityUpdates
+    }
+    : null;
+  const timestamp = Date.now();
+  const updateProfileParam = buildProfileUpdateParams(
+    compositeID,
+    updateBody,
+    updatedVisibility,
+    PROFILES_TABLE,
+    timestamp
+  );
+
+  // Transactions add the environment suffix themselves and cannot return attributes.
+  delete updateProfileParam.ReturnValues;
+  updateProfileParam.TableName = PROFILES_TABLE;
+  updateProfileParam.ConditionExpression = "attribute_exists(compositeID)";
+  if (updatedVisibility) {
+    // Do not overwrite another request's intervening visibility changes.
+    updateProfileParam.ExpressionAttributeNames["#previousVisibility"] = "viewableMap";
+    if (profile.viewableMap === undefined) {
+      updateProfileParam.ConditionExpression += " AND attribute_not_exists(#previousVisibility)";
+    } else {
+      updateProfileParam.ConditionExpression += " AND #previousVisibility = :previousVisibility";
+      updateProfileParam.ExpressionAttributeValues[":previousVisibility"] = profile.viewableMap;
+    }
+  }
+
+  if (comparePhone) guardProfilePhone(updateProfileParam, profile);
+
+  const userNames = { "#profileID": "profileID" };
+  const userValues = { ":profileID": profileID };
+  const userUpdates = [];
+  for (const [key, value] of Object.entries(updateBody)) {
+    if (!Object.hasOwn(PROFILE_USER_ATTRIBUTES, key)) continue;
+    const userKey = PROFILE_USER_ATTRIBUTES[key];
+    userNames[`#${userKey}`] = userKey;
+    userValues[`:${userKey}`] = value;
+    userUpdates.push(`#${userKey} = :${userKey}`);
+  }
+
+  const userWrite = {
+    TableName: USERS_TABLE,
+    Key: { id: userID },
+    ConditionExpression: "attribute_exists(id) AND #profileID = :profileID",
+    ExpressionAttributeNames: userNames,
+    ExpressionAttributeValues: userValues
+  };
+  if (userUpdates.length) {
+    userNames["#updatedAt"] = "updatedAt";
+    userValues[":updatedAt"] = timestamp;
+    userWrite.UpdateExpression = `SET ${[...userUpdates, "#updatedAt = :updatedAt"].join(", ")}`;
+  }
+
+  await db.writeMultiple([
+    { Update: updateProfileParam },
+    userUpdates.length ? { Update: userWrite } : { ConditionCheck: userWrite }
+  ]);
+  return { updatedVisibility, timestamp };
+}
+
 export const updatePublicProfile = protect(Access.USER, async (event) => {
   try {
     const userID = event.auth.email;
@@ -347,107 +495,34 @@ export const updatePublicProfile = protect(Access.USER, async (event) => {
       visibilityUpdates[key] = value;
     }
 
-    const user = await db.getOne(userID, USERS_TABLE);
-    const { profileID = null } = user || {};
-
-    if (!profileID) {
-      throw helpers.notFoundResponse("Profile", userID);
-    }
-
-    const compositeID = `PROFILE#${profileID}`;
-
-    const result = await db.query(PROFILES_TABLE, null, {
-      expression: "compositeID = :compositeID AND #type = :profileType",
-      expressionValues: {
-        ":compositeID": compositeID,
-        ":profileType": TYPES.PROFILE
-      },
-      expressionNames: {
-        "#type": "type"
-      }
-    });
-
-    if (!result || result.length === 0) {
-      throw helpers.createResponse(404, {
-        message: `Profile: ${userID} not found`
-      });
-    }
-
-    const profile = result[0];
-
-    const updatedVisibility = Object.keys(visibilityUpdates).length
-      ? {
-        ...profile.viewableMap,
-        ...visibilityUpdates
-      }
-      : null;
-    const timestamp = Date.now();
-    const updateProfileParam = buildProfileUpdateParams(
-      compositeID,
-      updateBody,
-      updatedVisibility,
-      PROFILES_TABLE,
-      timestamp
+    const ownedProfile = await readOwnedProfile(userID);
+    const contact = getContactUpdates(body, ownedProfile.profile, "profile");
+    const resume = body.resumeUpload === undefined
+      ? null
+      : await finalizeResumeUpload(userID, body.resumeUpload);
+    const attributes = { ...updateBody, ...contact };
+    const { updatedVisibility, timestamp } = await writeOwnedProfile(
+      userID,
+      ownedProfile,
+      { ...attributes, ...(resume ? { resume } : {}) },
+      visibilityUpdates,
+      Object.keys(contact).length > 0
     );
-
-    // Transactions add the environment suffix themselves and cannot return attributes.
-    delete updateProfileParam.ReturnValues;
-    updateProfileParam.TableName = PROFILES_TABLE;
-    updateProfileParam.ConditionExpression = "attribute_exists(compositeID)";
-    if (updatedVisibility) {
-      // Do not overwrite another request's intervening visibility changes.
-      updateProfileParam.ExpressionAttributeNames["#previousVisibility"] = "viewableMap";
-      if (profile.viewableMap === undefined) {
-        updateProfileParam.ConditionExpression += " AND attribute_not_exists(#previousVisibility)";
-      } else {
-        updateProfileParam.ConditionExpression += " AND #previousVisibility = :previousVisibility";
-        updateProfileParam.ExpressionAttributeValues[":previousVisibility"] = profile.viewableMap;
-      }
-    }
-
-    const userNames = { "#profileID": "profileID" };
-    const userValues = { ":profileID": profileID };
-    const userUpdates = [];
-    for (const [key, value] of Object.entries(updateBody)) {
-      if (!Object.hasOwn(PROFILE_USER_ATTRIBUTES, key)) continue;
-      const userKey = PROFILE_USER_ATTRIBUTES[key];
-      userNames[`#${userKey}`] = userKey;
-      userValues[`:${userKey}`] = value;
-      userUpdates.push(`#${userKey} = :${userKey}`);
-    }
-
-    const userWrite = {
-      TableName: USERS_TABLE,
-      Key: { id: userID },
-      ConditionExpression: "attribute_exists(id) AND #profileID = :profileID",
-      ExpressionAttributeNames: userNames,
-      ExpressionAttributeValues: userValues
-    };
-    if (userUpdates.length) {
-      userNames["#updatedAt"] = "updatedAt";
-      userValues[":updatedAt"] = timestamp;
-      userWrite.UpdateExpression = `SET ${[...userUpdates, "#updatedAt = :updatedAt"].join(", ")}`;
-    }
-
-    await db.writeMultiple([
-      { Update: updateProfileParam },
-      userUpdates.length ? { Update: userWrite } : { ConditionCheck: userWrite }
-    ]);
-    const data = {
-      Attributes: {
-        ...updateBody,
-        ...(updatedVisibility ? { viewableMap: updatedVisibility } : {}),
-        updatedAt: timestamp
-      }
-    };
-    return helpers.createResponse(200, {
+    const resumeFields = await resumeResponseFields(resume);
+    return profileResponse(200, {
       message: `successfully updated profile: ${userID}`,
-      data
+      ...resumeFields,
+      data: {
+        Attributes: {
+          ...attributes,
+          ...resumeFields,
+          ...(updatedVisibility ? { viewableMap: updatedVisibility } : {}),
+          updatedAt: timestamp
+        }
+      }
     });
-  } catch (err) {
-    console.error(err);
-    if (err?.statusCode && err?.body) return err;
-    return helpers.createResponse(500, { message: err.message || err });
+  } catch (error) {
+    return profileErrorResponse(error, "Unable to update profile.");
   }
 });
 
@@ -459,14 +534,7 @@ export const getPublicProfile = async (event) => {
 
     const { profileID } = event.pathParameters;
 
-    // Query using the GSI
-    const result = await db.getOneCustom({
-      TableName: PROFILES_TABLE + (process.env.ENVIRONMENT || ""),
-      Key: {
-        compositeID: `PROFILE#${profileID}`,
-        type: TYPES.PROFILE
-      }
-    });
+    const result = await readProfileById(profileID);
 
     if (!result) {
       throw helpers.notFoundResponse("Profile", profileID);
@@ -475,40 +543,63 @@ export const getPublicProfile = async (event) => {
     // Filter to only include public fields
     const publicProfile = filterPublicProfileFields(result);
 
-    return helpers.createResponse(200, publicProfile);
-  } catch (err) {
-    console.error(err);
-    return helpers.createResponse(500, { message: err.message || err });
+    if (result.resume) {
+      delete publicProfile.resumeURL;
+      if (result.viewableMap?.resumeURL === true) {
+        const { resumeURL } = await resumeResponseFields(result.resume);
+        if (resumeURL) publicProfile.resumeURL = resumeURL;
+      }
+    }
+    if (publicProfile.resumeURL && result.viewableMap?.resumeURL === true) {
+      publicProfile.viewableMap = { resumeURL: true };
+    }
+    return result.resume
+      ? profileResponse(200, publicProfile)
+      : helpers.createResponse(200, publicProfile);
+  } catch (error) {
+    return profileErrorResponse(error, "Unable to load profile.");
   }
 };
 
 export const getUserProfile = protect(Access.USER, async (event) => {
   try {
-    const userID = event.auth.email;
-
-    const user = await db.getOne(userID, USERS_TABLE);
-    const { profileID = null } = user || {};
-
-    if (!profileID) {
-      throw helpers.notFoundResponse("Profile", userID);
-    }
-
-    const result = await db.getOneCustom({
-      TableName: PROFILES_TABLE + (process.env.ENVIRONMENT || ""),
-      Key: {
-        compositeID: `PROFILE#${profileID}`,
-        type: TYPES.PROFILE
-      }
+    const { profile } = await readOwnedProfile(event.auth.email);
+    return profileResponse(200, {
+      ...withoutResumeStorageKey(profile),
+      ...(await resumeResponseFields(profile.resume))
     });
+  } catch (error) {
+    return profileErrorResponse(error, "Unable to load profile.");
+  }
+});
 
-    if (!result) {
-      throw helpers.notFoundResponse("Profile", profileID);
-    }
+function parseResumeBody(event) {
+  try {
+    return JSON.parse(event.body || "{}");
+  } catch {
+    throw new ResumeError(400, "Résumé requests must contain valid JSON.");
+  }
+}
 
-    return helpers.createResponse(200, result);
-  } catch (err) {
-    console.error(err);
-    return helpers.createResponse(500, { message: err.message || err });
+export const createResumeUploadUrl = protect(Access.USER, async (event) => {
+  try {
+    const upload = await issueResumeUpload(event.auth.email, parseResumeBody(event));
+    return profileResponse(200, upload);
+  } catch (error) {
+    return profileErrorResponse(error, "Unable to start résumé upload.");
+  }
+});
+
+export const saveResume = protect(Access.USER, async (event) => {
+  try {
+    const email = event.auth.email;
+    const data = parseResumeBody(event);
+    const ownedProfile = await readOwnedProfile(email);
+    const resume = await finalizeResumeUpload(email, data);
+    await writeOwnedProfile(email, ownedProfile, { resume }, {});
+    return profileResponse(200, await resumeResponseFields(resume));
+  } catch (error) {
+    return profileErrorResponse(error, "Unable to save résumé.");
   }
 });
 

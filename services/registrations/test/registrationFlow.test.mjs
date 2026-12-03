@@ -40,17 +40,24 @@ function batchEvent(updates, claims = admin) {
   };
 }
 
-function fixture({ event = {}, registrations = [], members = [] } = {}) {
+function fixture({ event = {}, registrations = [], members = [], profile } = {}) {
   const reads = [];
   const writes = [];
   const emails = [];
   const queries = [];
+  const transactions = [];
   const db = {
     async getOne(id, table, key) {
       reads.push({ id, table, key });
+      if (id === "blueprint" && table === "biztechEvents") return { id, year: 2027, ...event };
+      if (profile && table === "biztechUsers") return { profileID: "test-profile" };
       if (id === "hello-hacks" || id === "product+") return { id, year: 2026, ...event };
       if (members.includes(id) && key === undefined) return { id };
       return registrations.find((registration) => registration.id === id) ?? null;
+    },
+    async getOneCustom(params) {
+      reads.push(params);
+      return profile;
     },
     async query(table, index, key) {
       queries.push({ table, index, key });
@@ -65,11 +72,82 @@ function fixture({ event = {}, registrations = [], members = [] } = {}) {
       write.databaseKey = params.Key;
       return { Attributes: { registrationStatus: write.registrationStatus, applicationStatus: write.applicationStatus } };
     },
+    async writeMultiple(items) {
+      transactions.push(items);
+    },
   };
   const context = vm.createContext({ module: { exports: {} }, process: { env: {} }, console: { log() {}, error() {} }, infrastructure: { db, emails } });
   vm.runInContext(bundle.outputFiles[0].text, context);
-  return { handler: context.module.exports, reads, writes, emails, queries };
+  return { handler: context.module.exports, reads, writes, emails, queries, transactions };
 }
+
+test("Blueprint uses the signed-in identity and writes contact and registration atomically", async () => {
+  const { handler, transactions, writes } = fixture({
+    event: { registrationFormKey: "blueprint-2027", pricing: { members: 25 } },
+    profile: { resume: { key: "private-object-key" } }
+  });
+  const response = await handler.postBlueprintAttendee({
+    requestContext: { authorizer: { claims: { email: "attendee@example.com", email_verified: "true" } } },
+    body: JSON.stringify({
+      email: "other@example.com", fname: "Attendee", eventID: "blueprint", year: 2027,
+      registrationStatus: "registered",
+      blueprintContact: { phoneNumber: "+16045550123", allowSmsNotifications: true },
+      dynamicResponses: {
+        bp_resume: "https://example.invalid/untrusted-resume",
+        bp_resume_consent: "Yes",
+        bp_areas_of_interest: "Data Science"
+      }
+    })
+  });
+  assert.equal(response.statusCode, 201);
+  assert.equal(JSON.parse(response.body).registrationStatus, "incomplete");
+  assert.equal(writes[0].dynamicResponses.bp_resume, "Saved on profile");
+  assert.equal(writes[0].blueprintContact.phoneNumber, "+16045550123");
+  assert.equal(transactions[0][0].Update.Key.id, "attendee@example.com");
+  assert.equal(transactions[0][1].Update.Key.compositeID, "PROFILE#test-profile");
+  assert.equal(transactions[0][1].Update.ExpressionAttributeValues[":phone"], "+16045550123");
+  assert.equal(transactions[0][2].ConditionCheck.Key.id, "attendee@example.com");
+  assert.doesNotMatch(response.body, /16045550123|private-object-key/);
+});
+
+test("Blueprint rejects missing authentication and invalid phone numbers before writing", async () => {
+  const { handler, transactions } = fixture({
+    event: { registrationFormKey: "blueprint-2027" },
+    profile: {}
+  });
+  const body = JSON.stringify({
+    email: "attendee@example.com", eventID: "blueprint", year: 2027,
+    registrationStatus: "registered",
+    blueprintContact: { phoneNumber: "invalid", allowSmsNotifications: true }
+  });
+  assert.equal((await handler.postBlueprintAttendee({ body })).statusCode, 401);
+  assert.equal((await handler.post({ body })).statusCode, 403);
+  assert.equal((await handler.postBlueprintAttendee({
+    requestContext: { authorizer: { claims: { email: "attendee@example.com", email_verified: "true" } } },
+    body
+  })).statusCode, 400);
+  assert.equal(transactions.length, 0);
+});
+
+test("Blueprint private event contact only appears on the admin route", async () => {
+  const { handler } = fixture({
+    registrations: [{
+      id: "attendee@example.com",
+      blueprintContact: { phoneNumber: "+16045550123", allowSmsNotifications: false }
+    }]
+  });
+  const request = { queryStringParameters: { eventID: "blueprint", year: "2027" } };
+  const publicResponse = await handler.get(request);
+  assert.doesNotMatch(publicResponse.body, /16045550123|blueprintContact/);
+  assert.equal((await handler.getForAdmin(request)).statusCode, 401);
+  const response = await handler.getForAdmin({
+    ...request,
+    requestContext: { authorizer: { claims: admin } }
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.body).data[0].dynamicResponses.bp_phone_number, "+16045550123");
+  assert.equal(JSON.parse(response.body).data[0].dynamicResponses.bp_sms_notifications, "No");
+});
 
 for (const email of ["Applicant@Example.com", "Applicant%40Example.com", "Applicant%2Bteam%40Example.com", "Applicant+team@Example.com"]) {
   test(`cancels a registration for ${email}`, async () => {
