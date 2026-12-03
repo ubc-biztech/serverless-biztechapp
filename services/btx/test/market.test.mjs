@@ -141,6 +141,32 @@ test("snapshots clear the old settled-trade decline so admins can retry the rese
   assert.deepEqual(await readReset(), config.lastReset);
 });
 
+test("snapshots expose the effective funded membership override only before staging Kickstart IPO", async t => {
+  const { histories, projects, config } = market(t);
+  histories[tables.PROJECTS_TABLE] = [];
+  const previousEnvironment = process.env.ENVIRONMENT;
+  t.after(() => {
+    process.env.KICKSTART_EVENT_KEY = eventId;
+    if (previousEnvironment === undefined) delete process.env.ENVIRONMENT;
+    else process.env.ENVIRONMENT = previousEnvironment;
+  });
+  const readOverride = async () => JSON.parse((await getMarketSnapshot({})).body).data.allowFundedTeamMembership;
+  process.env.ENVIRONMENT = "";
+  Object.assign(config, { phase: "PRE_IPO", ipoAt: null, allowFundedTeamMembership: true });
+  assert.equal(await readOverride(), false);
+
+  const kickstartConfig = { ...config, projectId: "config:kickstart;2026" };
+  projects.set(kickstartConfig.projectId, kickstartConfig);
+  process.env.KICKSTART_EVENT_KEY = "kickstart;2026";
+  assert.equal(await readOverride(), true);
+
+  process.env.ENVIRONMENT = "PROD";
+  assert.equal(await readOverride(), false);
+  process.env.ENVIRONMENT = "";
+  kickstartConfig.phase = "IPO_PREPARING";
+  assert.equal(await readOverride(), false);
+});
+
 test("seed quotes and snapshots ignore company activation and use the event cutoff", async t => {
   const { config, project, histories, writes } = market(t);
   config.ipoAt = null;

@@ -18,6 +18,7 @@ export type SeedStatus = "ACTIVE" | "ENDED" | "LIVE";
 export interface BtxEventConfig {
   projectId: string;
   phase: "PRE_IPO" | "IPO_PREPARING" | "IPO_RESETTING" | "LIVE";
+  allowFundedTeamMembership?: boolean;
   previousIpoAt?: number;
   lastReset?: { ipoAt: number; status: "SUCCEEDED" | "DECLINED"; message?: string };
   ipoAt: number | null;

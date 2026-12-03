@@ -228,7 +228,39 @@ for (const operation of ["join", "leave", "remove"]) {
     assert.equal((await f.run()).statusCode, 409);
     assert.equal(f.writes.length, 0);
   });
+  test(`${operation} permits funded Kickstart companies only while staging opts in`, async () => {
+    const staging = fixture(operation);
+    staging.company.netShares = 1;
+    staging.config.allowFundedTeamMembership = true;
+    assert.equal((await staging.run()).statusCode, operation === "join" ? 200 : 204);
+    const [configCheck, companyCheck] = [staging.config.projectId, staging.projectId].map(projectId =>
+      staging.writes[0].find(item => item.ConditionCheck?.Key.projectId === projectId).ConditionCheck
+    );
+    assert.match(condition(configCheck), /phase = "PRE_IPO"/);
+    assert.match(condition(configCheck), /ipoAt = null/);
+    assert.match(condition(configCheck), /allowFundedTeamMembership = true/);
+    assert.equal(condition(companyCheck), "attribute_exists(projectId)");
+    assert.ok(staging.writes[0].every(item => !item.Put && !item.Delete));
+  });
 }
+
+test("the override leaves production, other events, and IPO transitions locked", async () => {
+  const cases = [
+    { options: { suffix: "PROD" } },
+    { options: { eventID: "future-event" } },
+    { phase: "IPO_PREPARING" },
+    { phase: "IPO_RESETTING", ipoAt: 1000 },
+    { phase: "LIVE", ipoAt: 1000 },
+    { phase: "PRE_IPO", ipoAt: 1000 },
+  ];
+  for (const { options, phase = "PRE_IPO", ipoAt = null } of cases) {
+    const f = fixture("join", options);
+    f.company.netShares = 1;
+    Object.assign(f.config, { allowFundedTeamMembership: true, phase, ipoAt });
+    assert.equal((await f.run()).statusCode, 409);
+    assert.equal(f.writes.length, 0);
+  }
+});
 
 test("formation fails closed for missing config and closes during IPO preparation", async () => {
   const missing = fixture();
@@ -289,6 +321,16 @@ test("last-member cleanup atomically deletes only an unused company and its exac
   assert.deepEqual(f.action("Delete", "bizBtxPrices").Key, { projectId: f.projectId, ts: 1 });
   assert.match(condition(f.action("Delete", "biztechTeams")), /size\(member_ids\) = 1/);
   assert.ok(f.writes[0].every(item => !Object.values(item)[0].TableName.includes("Holdings")));
+});
+
+test("the staging override protects a funded company from last-member deletion", async () => {
+  const f = fixture("leave", { members: [user] });
+  f.company.netShares = 1;
+  f.config.allowFundedTeamMembership = true;
+  const result = await f.run();
+  assert.equal(result.statusCode, 409);
+  assert.match(JSON.parse(result.body).message, /The last member cannot leave/);
+  assert.equal(f.writes.length, 0);
 });
 
 test("cleanup returns a conflict if company activity or membership changes before commit", async () => {
