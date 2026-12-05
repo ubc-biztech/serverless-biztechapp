@@ -22,6 +22,7 @@ provider:
     ENVIRONMENT: ${file(../../config.${self:provider.stage}.json):ENVIRONMENT}
     NODE_ENV: ${env:NODE_ENV}
     SNS_TOPIC_ARN: arn:aws:sns:us-west-2:432714361962:slackbot
+    RESUME_BUCKET: ${cf:biztechApi-profiles-${self:provider.stage}.ProfileResumeBucketName}
   apiGateway:
     restApiId: !ImportValue ${self:provider.stage}-ExtApiGatewayRestApiId
     restApiRootResourceId: !ImportValue ${self:provider.stage}-ExtApiGatewayRestApiRootResourceId
@@ -42,16 +43,25 @@ provider:
     - Effect: Allow
       Action:
         - dynamodb:GetItem
+        - dynamodb:UpdateItem
         - dynamodb:ConditionCheckItem
       Resource:
         - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechUsers${self:provider.environment.ENVIRONMENT}"
     - Effect: Allow
       Action:
         - dynamodb:GetItem
+        - dynamodb:PutItem
         - dynamodb:UpdateItem
         - dynamodb:TransactWriteItems
       Resource:
         - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechProfiles${self:provider.environment.ENVIRONMENT}"
+    - Effect: Allow
+      Action:
+        - s3:GetObject
+        - s3:PutObject
+      Resource:
+        - "arn:aws:s3:::${self:provider.environment.RESUME_BUCKET}/pending/*"
+        - "arn:aws:s3:::${self:provider.environment.RESUME_BUCKET}/resumes/*"
     - Effect: Allow
       Action:
         - dynamodb:GetItem
