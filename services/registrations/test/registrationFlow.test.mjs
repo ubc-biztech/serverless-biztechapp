@@ -9,6 +9,15 @@ import vm from "node:vm";
 const mocks = {
   "../../lib/docClient": "export default {};",
   "../../lib/db": "export default globalThis.infrastructure.db;",
+  "../../lib/db.js": "export default globalThis.infrastructure.db;",
+  "../profiles/resume.js": `
+    export class ResumeError extends Error {
+      constructor(statusCode, message) { super(message); this.statusCode = statusCode; }
+    }
+    export async function finalizeResumeUpload(email, input) {
+      globalThis.infrastructure.resumes.push({ email, input });
+      return { key: "resumes/owner/" + input.id + ".pdf", fileName: input.fileName };
+    }`,
   "@sendgrid/mail": "export default { setApiKey() {} };",
   "ics": "export function createEvent() {}",
   "../../lib/snsHelper": "export const sendSNSNotification = async () => {};",
@@ -40,17 +49,19 @@ function batchEvent(updates, claims = admin) {
   };
 }
 
-function fixture({ event = {}, registrations = [], members = [], profile } = {}) {
+function fixture({ event = {}, registrations = [], members = [], profile, user } = {}) {
   const reads = [];
   const writes = [];
   const emails = [];
   const queries = [];
   const transactions = [];
+  const resumes = [];
   const db = {
     async getOne(id, table, key) {
       reads.push({ id, table, key });
       if (id === "blueprint" && table === "biztechEvents") return { id, year: 2027, ...event };
       if (profile && table === "biztechUsers") return { profileID: "test-profile" };
+      if (user && table === "biztechUsers") return user;
       if (id === "hello-hacks" || id === "product+") return { id, year: 2026, ...event };
       if (members.includes(id) && key === undefined) return { id };
       return registrations.find((registration) => registration.id === id) ?? null;
@@ -76,9 +87,9 @@ function fixture({ event = {}, registrations = [], members = [], profile } = {})
       transactions.push(items);
     },
   };
-  const context = vm.createContext({ module: { exports: {} }, process: { env: {} }, console: { log() {}, error() {} }, infrastructure: { db, emails } });
+  const context = vm.createContext({ module: { exports: {} }, process: { env: {} }, console: { log() {}, error() {} }, infrastructure: { db, emails, resumes } });
   vm.runInContext(bundle.outputFiles[0].text, context);
-  return { handler: context.module.exports, reads, writes, emails, queries, transactions };
+  return { handler: context.module.exports, reads, writes, emails, queries, transactions, resumes };
 }
 
 test("Blueprint uses the signed-in identity and writes contact and registration atomically", async () => {
@@ -108,6 +119,83 @@ test("Blueprint uses the signed-in identity and writes contact and registration 
   assert.equal(transactions[0][1].Update.ExpressionAttributeValues[":phone"], "+16045550123");
   assert.equal(transactions[0][2].ConditionCheck.Key.id, "attendee@example.com");
   assert.doesNotMatch(response.body, /16045550123|private-object-key/);
+});
+
+const attendeeClaims = { email: "attendee@example.com", email_verified: "true" };
+
+function blueprintBody(overrides = {}) {
+  return JSON.stringify({
+    eventID: "blueprint", year: 2027, registrationStatus: "registered", fname: "Ada",
+    basicInformation: { fname: "Ada", lname: "Lovelace", gender: "she/her", year: "year3", major: "Math" },
+    blueprintContact: { phoneNumber: "+16045550123", allowSmsNotifications: true },
+    dynamicResponses: { bp_resume_consent: "Yes", bp_areas_of_interest: "Data Science" },
+    ...overrides
+  });
+}
+
+test("Blueprint creates a profile for a signed-in user who has not onboarded", async () => {
+  const { handler, transactions, writes, resumes } = fixture({
+    event: { registrationFormKey: "blueprint-2027" },
+    user: { id: "attendee@example.com" }
+  });
+  const response = await handler.postBlueprintAttendee({
+    requestContext: { authorizer: { claims: attendeeClaims } },
+    body: blueprintBody({ resumeUpload: { id: "upload-id", fileName: "resume.pdf" } })
+  });
+  assert.equal(response.statusCode, 201);
+  assert.equal(resumes.length, 1);
+  assert.equal(resumes[0].email, "attendee@example.com");
+  assert.equal(resumes[0].input.id, "upload-id");
+  assert.equal(writes[0].dynamicResponses.bp_resume, "Saved on profile");
+  assert.equal(Object.hasOwn(writes[0], "studentId"), false);
+
+  const [registration, profilePut, userUpdate] = transactions[0];
+  assert.equal(registration.Update.Key.id, "attendee@example.com");
+  const profile = profilePut.Put.Item;
+  assert.equal(profilePut.Put.ConditionExpression, "attribute_not_exists(compositeID)");
+  assert.equal(profile.compositeID, `PROFILE#${profile.profileID}`);
+  assert.equal(profile.profileType, "ATTENDEE");
+  assert.equal(profile.fname, "Ada");
+  assert.equal(profile.lname, "Lovelace");
+  assert.equal(profile.major, "Math");
+  assert.equal(profile.year, "3rd Year");
+  assert.equal(profile.phoneNumber, "+16045550123");
+  assert.equal(profile.smsConsentSource, "blueprint");
+  assert.equal(profile.resume.fileName, "resume.pdf");
+  // Only the profile link is written: onboarding stays pending.
+  assert.equal(userUpdate.Update.Key.id, "attendee@example.com");
+  assert.equal(userUpdate.Update.UpdateExpression, "SET profileID = :profileID, updatedAt = :timestamp");
+  assert.equal(userUpdate.Update.ExpressionAttributeValues[":profileID"], profile.profileID);
+  assert.match(userUpdate.Update.ConditionExpression, /attribute_not_exists\(profileID\)/);
+  assert.doesNotMatch(response.body, /16045550123|resumes\//);
+});
+
+test("Blueprint without a profile skips the résumé when consent is withheld", async () => {
+  const { handler, transactions, writes, resumes } = fixture({
+    event: { registrationFormKey: "blueprint-2027" },
+    user: { id: "attendee@example.com" }
+  });
+  const response = await handler.postBlueprintAttendee({
+    requestContext: { authorizer: { claims: attendeeClaims } },
+    body: blueprintBody({
+      dynamicResponses: { bp_resume_consent: "No" },
+      resumeUpload: { id: "upload-id", fileName: "resume.pdf" }
+    })
+  });
+  assert.equal(response.statusCode, 201);
+  assert.equal(resumes.length, 0);
+  assert.equal(writes[0].dynamicResponses.bp_resume_consent, "No");
+  assert.equal(Object.hasOwn(transactions[0][1].Put.Item, "resume"), false);
+});
+
+test("Blueprint asks the user to sign in again when their account row is missing", async () => {
+  const { handler, transactions } = fixture({ event: { registrationFormKey: "blueprint-2027" } });
+  const response = await handler.postBlueprintAttendee({
+    requestContext: { authorizer: { claims: attendeeClaims } },
+    body: blueprintBody()
+  });
+  assert.equal(response.statusCode, 409);
+  assert.equal(transactions.length, 0);
 });
 
 test("Blueprint rejects missing authentication and invalid phone numbers before writing", async () => {

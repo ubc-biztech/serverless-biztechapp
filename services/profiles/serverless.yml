@@ -216,3 +216,8 @@ resources:
               Status: Enabled
               Prefix: pending/
               ExpirationInDays: 1
+  Outputs:
+    # Registrations reads this to save résumés from the BluePrint attendee form.
+    ProfileResumeBucketName:
+      Value:
+        Ref: ProfileResumeBucket
