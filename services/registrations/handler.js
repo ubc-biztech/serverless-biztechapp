@@ -728,24 +728,45 @@ async function updateExistingRegistration(data, email, fname, batchCapacity) {
   return updateHelper(data, false, email, fname, false, { existingEvent, batchCapacity });
 }
 
+// What a signed-in user may change on their own registration. Everything
+// else (check-in, points, application decisions) is admin-only.
+const SELF_SERVICE_FIELDS = new Set(["eventID", "year", "registrationStatus"]);
+const SELF_SERVICE_STATUSES = new Set([
+  REGISTRATION_STATUS.CANCELLED,
+  REGISTRATION_STATUS.ACCEPTED_COMPLETE
+]);
+
+// Mirrors the frontend's needsConfirmation: free acceptances wait in
+// acceptedPending, and members can confirm free member-priced acceptances.
+async function canConfirmAttendance(registration, data, email) {
+  if (registration.registrationStatus === REGISTRATION_STATUS.ACCEPTED_PENDING) {
+    return true;
+  }
+  if (registration.registrationStatus !== REGISTRATION_STATUS.ACCEPTED) {
+    return false;
+  }
+  const existingEvent = await db.getOne(data.eventID, EVENTS_TABLE, {
+    year: data.year
+  });
+  if (!existingEvent?.isApplicationBased || existingEvent.pricing?.members !== 0) {
+    return false;
+  }
+  return !isEmpty(await db.getOne(email, MEMBERS_TABLE));
+}
+
+const forbidden = (message) => helpers.createResponse(403, {
+  message
+});
+
 /**
  * Update a registration entry.
  * Side effect: Sends an email to the user if the registration status is changed to anything that is not Checked In.
  *
- * Args:
- *  event: The event object. It must contain the following:
- *      - pathParameters: object with the following properties
- *          - email: string
- *          - fname: string
- *      - body: object with the following properties
- *          - eventID: string
- *          - year: number
- *  ctx: The context object
- *  callback: The callback function
- *
- * Returns: The response object
+ * Signed-in users may cancel or confirm their own registration; admins may
+ * update any registration. The `{fname}` path segment is ignored: the name
+ * used in emails and the QR code comes from the stored registration.
  */
-export const put = async (event, ctx, callback) => {
+export const put = protect(Access.USER, async (event) => {
   try {
     if (!event.pathParameters || !event.pathParameters.email)
       throw helpers.missingIdQueryResponse("user");
@@ -753,12 +774,8 @@ export const put = async (event, ctx, callback) => {
     // API Gateway can forward URL-encoded path parameters. Decode once before
     // validating or looking up the registration; preserve literal + characters.
     let email;
-    let fname;
     try {
       email = decodeURIComponent(event.pathParameters.email).toLowerCase();
-      fname = event.pathParameters.fname
-        ? decodeURIComponent(event.pathParameters.fname)
-        : undefined;
     } catch {
       throw helpers.inputError("Invalid registration path parameters");
     }
@@ -789,6 +806,36 @@ export const put = async (event, ctx, callback) => {
       }
     });
 
+    const isAdmin = event.auth.isAdmin;
+    if (!isAdmin) {
+      if (email !== event.auth.email) {
+        return forbidden("You can only update your own registration");
+      }
+      if (
+        Object.keys(data).some((key) => !SELF_SERVICE_FIELDS.has(key)) ||
+        !SELF_SERVICE_STATUSES.has(data.registrationStatus)
+      ) {
+        return forbidden("You can only cancel or confirm your registration");
+      }
+    }
+
+    const registration = await db.getOne(email, USER_REGISTRATIONS_TABLE, {
+      "eventID;year": `${data.eventID};${data.year}`
+    });
+    if (!registration) {
+      return helpers.createResponse(409, {
+        message: "This user is not registered for this event"
+      });
+    }
+    if (
+      !isAdmin &&
+      data.registrationStatus === REGISTRATION_STATUS.ACCEPTED_COMPLETE &&
+      !(await canConfirmAttendance(registration, data, email))
+    ) {
+      return forbidden("This registration can't be confirmed");
+    }
+
+    const fname = registration.fname ?? registration.basicInformation?.fname ?? "";
     return await updateExistingRegistration(data, email, fname);
   } catch (err) {
     console.error(err);
@@ -800,7 +847,7 @@ export const put = async (event, ctx, callback) => {
       message: (err && err.message) || "Internal server error"
     });
   }
-};
+});
 
 async function applyBulkRegistrationUpdate(update, eventID, year, batchCapacity) {
   const { email, fname, registrationStatus, applicationStatus } = update ?? {};
