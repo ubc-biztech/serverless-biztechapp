@@ -1,5 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import helpers from "../../lib/handlerHelpers";
+import { createStripeProduct } from "../../lib/stripeProducts";
 import registrationHelpers from "../registrations/helpers.js";
 import type {
   RegistrationQuestion,
@@ -229,4 +230,42 @@ export function buildQaSlackMessage({
       },
     ],
   };
+}
+
+// NOTE: future eventIds should only contain alphanumeric characters 
+export const getEventProductId = (eventId: string, year: number | string) =>
+  `${eventId}_${year}`;
+
+/** Creates a new product whenever a new event is created */
+export async function createEventProduct({
+  eventId,
+  year,
+  name,
+  description,
+  imageUrl,
+}: {
+  eventId: string;
+  year: number | string;
+  name: string;
+  description?: string;
+  imageUrl?: string;
+}) {
+  const stripeKey = process.env.ENVIRONMENT === "PROD"
+    ? process.env.STRIPE_PROD_KEY
+    : process.env.STRIPE_DEV_KEY;
+
+  if (!stripeKey) {
+    throw new Error("Stripe API key is missing for the Events service");
+  }
+
+  const { default: Stripe } = await import("stripe");
+  const stripe = new Stripe(stripeKey, { apiVersion: "2020-08-27" });
+
+  return createStripeProduct(stripe, {
+    id: getEventProductId(eventId, year),
+    name: `${name} (${year})`,
+    description,
+    images: imageUrl ? [imageUrl] : [],
+    metadata: { eventId, year: String(year) },
+  });
 }
