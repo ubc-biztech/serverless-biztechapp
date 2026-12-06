@@ -260,6 +260,135 @@ export const create = protect(Access.USER, async (event) => {
   }
 });
 
+// Event forms send year codes; profiles store the onboarding labels.
+const BASIC_PROFILE_YEARS = Object.freeze({
+  year1: "1st Year",
+  year2: "2nd Year",
+  year3: "3rd Year",
+  year4: "4th Year",
+  "year5+": "5+ Year",
+  notApplicable: "Other"
+});
+const MAX_BASIC_PROFILE_FIELD_LENGTH = 100;
+
+function parseBasicProfile(body) {
+  let data;
+  try {
+    data = JSON.parse(body || "{}");
+  } catch {
+    throw helpers.inputError("Request body must be valid JSON");
+  }
+  if (!data || typeof data !== "object") {
+    throw helpers.inputError("Request body must be an object");
+  }
+
+  const fields = {};
+  for (const key of ["fname", "lname", "pronouns", "major"]) {
+    const value = typeof data[key] === "string" ? data[key].trim() : "";
+    if (!value) throw helpers.inputError(`${key} is required`);
+    if (value.length > MAX_BASIC_PROFILE_FIELD_LENGTH) {
+      throw helpers.inputError(
+        `${key} must be at most ${MAX_BASIC_PROFILE_FIELD_LENGTH} characters`
+      );
+    }
+    fields[key] = value;
+  }
+  if (!Object.hasOwn(BASIC_PROFILE_YEARS, data.year)) {
+    throw helpers.inputError("Invalid year level");
+  }
+  return {
+    ...fields,
+    year: BASIC_PROFILE_YEARS[data.year],
+    resumeUpload: data.resumeUpload
+  };
+}
+
+async function readAccount(email) {
+  const user = await db.getOneCustom({
+    TableName: USERS_TABLE + (process.env.ENVIRONMENT || ""),
+    Key: { id: email },
+    ConsistentRead: true
+  });
+  const profile = user?.profileID ? await readProfileById(user.profileID) : null;
+  return {
+    user,
+    profile
+  };
+}
+
+const existingProfileResponse = (profile) =>
+  profileResponse(200, {
+    message: "Profile already exists",
+    profile: withoutResumeStorageKey(profile)
+  });
+
+/**
+ * Creates a minimal profile for a signed-in user who registers for an event
+ * before onboarding. It leaves onboardingYear unset, so the user is still asked
+ * to onboard later, and onboarding then fills in the same profile. Calling it
+ * again once the profile exists returns that profile unchanged.
+ */
+export const createBasicProfile = protect(Access.USER, async (event) => {
+  try {
+    const email = event.auth.email;
+    const data = parseBasicProfile(event.body);
+
+    const { user, profile } = await readAccount(email);
+    if (profile) return existingProfileResponse(profile);
+
+    const resume = data.resumeUpload === undefined
+      ? null
+      : await finalizeResumeUpload(email, data.resumeUpload);
+    const privateFields = resume ? { resume } : {};
+    const profileData = {
+      firstName: data.fname,
+      lastName: data.lname,
+      pronouns: data.pronouns,
+      major: data.major,
+      year: data.year
+    };
+    const userFields = {
+      fname: data.fname,
+      lname: data.lname
+    };
+    const profileType = email.endsWith("@ubcbiztech.com")
+      ? PROFILE_TYPES.EXEC
+      : PROFILE_TYPES.ATTENDEE;
+
+    if (user?.profileID) {
+      // Migrated account linked to a profile row that was never written.
+      await updateProfileFromMembershipData(
+        user.profileID,
+        profileData,
+        profileType,
+        privateFields
+      );
+      await db.updateDB(email, userFields, USERS_TABLE);
+      return profileResponse(201, {
+        message: `Created profile for ${email}`,
+        profileID: user.profileID
+      });
+    }
+
+    try {
+      return await createProfile(
+        email,
+        profileType,
+        profileData,
+        privateFields,
+        userFields
+      );
+    } catch (error) {
+      // A concurrent request (e.g. a double submit) may have created it first.
+      const { profile: created } = await readAccount(email).catch(() => ({}));
+      if (created) return existingProfileResponse(created);
+      throw error;
+    }
+  } catch (err) {
+    return profileErrorResponse(err, "Unable to create profile.");
+  }
+});
+
 // deprecated, will be done in another pr
 export const createPartialPartnerProfile = async (event) => {
   try {

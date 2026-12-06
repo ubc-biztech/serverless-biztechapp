@@ -66,7 +66,8 @@ export async function createProfile(
   email,
   profileType,
   onboardingData = null,
-  privateFields = {}
+  privateFields = {},
+  userFields = {}
 ) {
   const [memberData, userData] = await Promise.all([
     onboardingData
@@ -97,12 +98,27 @@ export async function createProfile(
     ...privateFields
   };
 
+  // Extra user attributes are written in the same transaction as the link.
+  const userSets = Object.keys(userFields).map(
+    (key) => `#${key} = :user_${key}`
+  );
   const updateParams = {
-    UpdateExpression: "set profileID = :profileID, updatedAt = :updatedAt",
+    UpdateExpression: [
+      "set profileID = :profileID, updatedAt = :updatedAt",
+      ...userSets
+    ].join(", "),
     ExpressionAttributeValues: {
       ":profileID": profileID,
-      ":updatedAt": timestamp
+      ":updatedAt": timestamp,
+      ...Object.fromEntries(
+        Object.entries(userFields).map(([key, value]) => [`:user_${key}`, value])
+      )
     },
+    ...(userSets.length > 0 && {
+      ExpressionAttributeNames: Object.fromEntries(
+        Object.keys(userFields).map((key) => [`#${key}`, key])
+      )
+    }),
     ConditionExpression:
       "attribute_exists(id) AND attribute_not_exists(profileID)"
   };

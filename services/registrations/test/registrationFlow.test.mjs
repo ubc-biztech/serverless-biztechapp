@@ -40,7 +40,7 @@ function batchEvent(updates, claims = admin) {
   };
 }
 
-function fixture({ event = {}, registrations = [], members = [], profile } = {}) {
+function fixture({ event = {}, registrations = [], members = [], profile, user = {} } = {}) {
   const reads = [];
   const writes = [];
   const emails = [];
@@ -50,13 +50,15 @@ function fixture({ event = {}, registrations = [], members = [], profile } = {})
     async getOne(id, table, key) {
       reads.push({ id, table, key });
       if (id === "blueprint" && table === "biztechEvents") return { id, year: 2027, ...event };
-      if (profile && table === "biztechUsers") return { profileID: "test-profile" };
       if (id === "hello-hacks" || id === "product+") return { id, year: 2026, ...event };
-      if (members.includes(id) && key === undefined) return { id };
+      if (table.startsWith("biztechMembers")) return members.includes(id) ? { id } : null;
       return registrations.find((registration) => registration.id === id) ?? null;
     },
     async getOneCustom(params) {
       reads.push(params);
+      if (params.TableName === "biztechUsers") {
+        return profile ? { profileID: "test-profile", ...user } : null;
+      }
       return profile;
     },
     async query(table, index, key) {
@@ -110,6 +112,34 @@ test("Blueprint uses the signed-in identity and writes contact and registration 
   assert.doesNotMatch(response.body, /16045550123|private-object-key/);
 });
 
+test("Blueprint reads the user consistently and omits a missing student ID", async () => {
+  const request = (studentId) => {
+    const { handler, reads, writes } = fixture({
+      event: { registrationFormKey: "blueprint-2027" },
+      profile: {},
+      user: studentId === undefined ? {} : { studentId }
+    });
+    return handler.postBlueprintAttendee({
+      requestContext: { authorizer: { claims: { email: "attendee@example.com", email_verified: "true" } } },
+      body: JSON.stringify({
+        email: "attendee@example.com", fname: "Attendee", eventID: "blueprint", year: 2027,
+        registrationStatus: "registered",
+        blueprintContact: { phoneNumber: "+16045550123", allowSmsNotifications: false }
+      })
+    }).then((response) => ({ response, reads, writes }));
+  };
+
+  const withoutId = await request(undefined);
+  assert.equal(withoutId.response.statusCode, 201);
+  assert.equal(Object.hasOwn(withoutId.writes[0], "studentId"), false);
+  const userRead = withoutId.reads.find((read) => read.TableName === "biztechUsers");
+  assert.equal(userRead.ConsistentRead, true);
+  assert.equal(userRead.Key.id, "attendee@example.com");
+
+  const withId = await request(12345678);
+  assert.equal(withId.writes[0].studentId, 12345678);
+});
+
 test("Blueprint rejects missing authentication and invalid phone numbers before writing", async () => {
   const { handler, transactions } = fixture({
     event: { registrationFormKey: "blueprint-2027" },
@@ -149,11 +179,17 @@ test("Blueprint private event contact only appears on the admin route", async ()
   assert.equal(JSON.parse(response.body).data[0].dynamicResponses.bp_sms_notifications, "No");
 });
 
+const signedIn = (email) => ({ authorizer: { claims: { email, email_verified: "true" } } });
+
 for (const email of ["Applicant@Example.com", "Applicant%40Example.com", "Applicant%2Bteam%40Example.com", "Applicant+team@Example.com"]) {
   test(`cancels a registration for ${email}`, async () => {
-    const { handler, reads, writes, emails } = fixture();
+    const owner = decodeURIComponent(email).toLowerCase();
+    const { handler, reads, writes, emails } = fixture({
+      registrations: [{ id: owner, fname: "Mary Jane", registrationStatus: "registered" }]
+    });
     const response = await handler.put({
-      pathParameters: { email, fname: "Mary%20Jane" },
+      requestContext: signedIn(owner),
+      pathParameters: { email, fname: "Ignored%20Name" },
       body: JSON.stringify({ eventID: "hello-hacks", year: 2026, registrationStatus: "cancelled" }),
     });
     assert.equal(response.statusCode, 200);
@@ -170,6 +206,7 @@ for (const email of ["bad%ZZ", "not-an-email", "Applicant%2540Example.com"]) {
   test(`rejects invalid or double-encoded email ${email} without writing`, async () => {
     const { handler, writes } = fixture();
     const response = await handler.put({
+      requestContext: signedIn("applicant@example.com"),
       pathParameters: { email },
       body: JSON.stringify({ eventID: "hello-hacks", year: 2026, registrationStatus: "cancelled" }),
     });
@@ -177,6 +214,85 @@ for (const email of ["bad%ZZ", "not-an-email", "Applicant%2540Example.com"]) {
     assert.equal(writes.length, 0);
   });
 }
+
+test("registration updates require a signed-in caller", async () => {
+  const { handler, writes } = fixture();
+  const response = await handler.put({
+    pathParameters: { email: "applicant@example.com", fname: "Applicant" },
+    body: JSON.stringify({ eventID: "hello-hacks", year: 2026, registrationStatus: "cancelled" }),
+  });
+  assert.equal(response.statusCode, 401);
+  assert.equal(writes.length, 0);
+});
+
+test("users can only cancel or confirm their own registration", async () => {
+  const registration = { id: "applicant@example.com", fname: "Applicant", registrationStatus: "registered" };
+  const put = (caller, body, email = "applicant@example.com") => {
+    const f = fixture({ registrations: [registration] });
+    return f.handler.put({
+      requestContext: signedIn(caller),
+      pathParameters: { email, fname: "Applicant" },
+      body: JSON.stringify({ eventID: "hello-hacks", year: 2026, ...body }),
+    }).then((response) => ({ response, writes: f.writes }));
+  };
+
+  for (const [caller, body] of [
+    ["someone@example.com", { registrationStatus: "cancelled" }],
+    ["applicant@example.com", { registrationStatus: "checkedIn" }],
+    ["applicant@example.com", { registrationStatus: "cancelled", points: 100 }],
+    ["applicant@example.com", { applicationStatus: "accepted" }],
+    ["applicant@example.com", { registrationStatus: "acceptedComplete" }],
+  ]) {
+    const { response, writes } = await put(caller, body);
+    assert.equal(response.statusCode, 403, JSON.stringify({ caller, body }));
+    assert.equal(writes.length, 0);
+  }
+
+  const admin = await put("exec@ubcbiztech.com", { registrationStatus: "checkedIn" });
+  assert.equal(admin.response.statusCode, 200);
+  assert.equal(admin.writes[0].registrationStatus, "checkedIn");
+});
+
+test("users can confirm an acceptance that is waiting for them", async () => {
+  const { handler, writes, emails } = fixture({
+    registrations: [{ id: "applicant@example.com", fname: "Applicant", registrationStatus: "acceptedPending" }]
+  });
+  const response = await handler.put({
+    requestContext: signedIn("applicant@example.com"),
+    pathParameters: { email: "applicant@example.com", fname: "undefined" },
+    body: JSON.stringify({ eventID: "hello-hacks", year: 2026, registrationStatus: "acceptedComplete" }),
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(writes[0].registrationStatus, "acceptedComplete");
+  assert.ok(emails.every(([user]) => user.fname === "Applicant"));
+});
+
+test("members can confirm a free member-priced acceptance; others can't", async () => {
+  for (const [members, expected] of [[["applicant@example.com"], 200], [[], 403]]) {
+    const { handler } = fixture({
+      event: { isApplicationBased: true, pricing: { members: 0, nonMembers: 10 } },
+      members,
+      registrations: [{ id: "applicant@example.com", fname: "Applicant", registrationStatus: "accepted" }]
+    });
+    const response = await handler.put({
+      requestContext: signedIn("applicant@example.com"),
+      pathParameters: { email: "applicant@example.com", fname: "Applicant" },
+      body: JSON.stringify({ eventID: "hello-hacks", year: 2026, registrationStatus: "acceptedComplete" }),
+    });
+    assert.equal(response.statusCode, expected, JSON.stringify(members));
+  }
+});
+
+test("updating a registration that doesn't exist returns 409 without writing", async () => {
+  const { handler, writes } = fixture();
+  const response = await handler.put({
+    requestContext: signedIn("exec@ubcbiztech.com"),
+    pathParameters: { email: "applicant@example.com", fname: "Applicant" },
+    body: JSON.stringify({ eventID: "hello-hacks", year: 2026, registrationStatus: "checkedIn" }),
+  });
+  assert.equal(response.statusCode, 409);
+  assert.equal(writes.length, 0);
+});
 
 test("new HelloHacks registration preserves free-text dietary restrictions", async () => {
   const { handler, writes } = fixture();

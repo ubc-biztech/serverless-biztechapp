@@ -34,10 +34,14 @@ function fixture({ teamID, btxEnabled = true, registered = true } = {}) {
   return f;
 }
 
+// Only admins may send extra fields to put, so put exercises the guard as an admin.
+const exec = "exec@ubcbiztech.com";
+
 for (const route of ["post", "put"]) {
   test(`${route} cannot directly assign BTX membership or send side effects`, async () => {
     const f = fixture({ registered: route !== "post" });
-    const result = await f.handler[route](f.event({ email, registrationStatus: "acceptedComplete", teamID: "123456" }));
+    const caller = route === "put" ? exec : email;
+    const result = await f.handler[route](f.event({ email, registrationStatus: "acceptedComplete", teamID: "123456" }, caller));
     assert.equal(result.statusCode, 400);
     assert.equal(f.writes.length, 0);
     assert.equal(f.notifications, 0);
@@ -46,7 +50,8 @@ for (const route of ["post", "put"]) {
 
 test("an explicit null teamID cannot bypass membership protection", async () => {
   const f = fixture({ teamID: "123456" });
-  assert.equal((await f.handler.put(f.event({ teamID: null }))).statusCode, 400);
+  assert.equal((await f.handler.put(f.event({ teamID: null }, exec))).statusCode, 400);
+  assert.equal((await f.handler.put(f.event({ teamID: null }))).statusCode, 403);
   assert.equal(f.writes.length, 0);
 });
 
