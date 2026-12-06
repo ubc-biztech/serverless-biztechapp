@@ -13,8 +13,6 @@ import {
   USER_REGISTRATIONS_TABLE
 } from "../../constants/tables";
 import { guardProfilePhone, normalizeProfileContact } from "../profiles/contact.js";
-import { buildEventProfile } from "../profiles/helpers.js";
-import { finalizeResumeUpload, ResumeError } from "../profiles/resume.js";
 import SESEmailService from "./EmailService/SESEmailService";
 import awsConfig from "../../lib/config";
 import { REGISTRATION_STATUS, STATUS_FIELD } from "./constants";
@@ -323,41 +321,7 @@ async function createRegistration(
     };
 
     let res;
-    if (blueprint?.newProfile) {
-      // First BluePrint registration before onboarding: create the profile,
-      // link it to the user, and register in one transaction. onboardingYear
-      // stays unset so the user is still asked to onboard later.
-      const { ReturnValues, ...registrationUpdate } = params;
-      const timestamp = Date.now();
-      await db.writeMultiple([
-        { Update: { ...registrationUpdate, TableName: USER_REGISTRATIONS_TABLE } },
-        {
-          Put: {
-            TableName: PROFILES_TABLE,
-            Item: {
-              ...blueprint.newProfile,
-              phoneNumber: blueprint.contact.phoneNumber,
-              allowSmsNotifications: blueprint.contact.allowSmsNotifications,
-              smsConsentUpdatedAt: timestamp,
-              smsConsentSource: "blueprint"
-            },
-            ConditionExpression: "attribute_not_exists(compositeID)"
-          }
-        },
-        {
-          Update: {
-            TableName: USERS_TABLE,
-            Key: { id: email },
-            UpdateExpression: "SET profileID = :profileID, updatedAt = :timestamp",
-            ConditionExpression: "attribute_exists(id) AND attribute_not_exists(profileID)",
-            ExpressionAttributeValues: {
-              ":profileID": blueprint.profileID,
-              ":timestamp": timestamp
-            }
-          }
-        }
-      ]);
-    } else if (blueprint) {
+    if (blueprint) {
       const { ReturnValues, ...registrationUpdate } = params;
       const profileUpdate = {
         TableName: PROFILES_TABLE,
@@ -551,42 +515,25 @@ async function submitRegistration(event, { blueprintAttendee = false, manualAdmi
         return helpers.createResponse(400, { message: "Provide a phone number and SMS preference." });
       }
 
-      const user = await db.getOne(data.email, USERS_TABLE);
-      if (!user) {
-        return helpers.createResponse(409, { message: "Sign out and back in, then try registering again." });
+      // Consistent so a profile created just before registering is visible.
+      const user = await db.getOneCustom({
+        TableName: USERS_TABLE + (process.env.ENVIRONMENT || ""),
+        Key: { id: data.email },
+        ConsistentRead: true
+      });
+      const profileID = user?.profileID;
+      const profile = profileID && await db.getOneCustom({
+        TableName: PROFILES_TABLE + (process.env.ENVIRONMENT || ""),
+        Key: { compositeID: `PROFILE#${profileID}`, type: "PROFILE" },
+        ConsistentRead: true
+      });
+      if (!profile) {
+        return helpers.createResponse(409, { message: "Finish setting up your BizTech profile before registering." });
       }
-      const dynamicResponses = data.dynamicResponses ?? {};
-      const wantsResume = dynamicResponses.bp_resume_consent === "Yes";
-      let profile;
-      if (user.profileID) {
-        profile = await db.getOneCustom({
-          TableName: PROFILES_TABLE + (process.env.ENVIRONMENT || ""),
-          Key: { compositeID: `PROFILE#${user.profileID}`, type: "PROFILE" },
-          ConsistentRead: true
-        });
-        if (!profile) {
-          return helpers.createResponse(409, { message: "We couldn't load your BizTech profile. Please try again." });
-        }
-        blueprint = { profileID: user.profileID, profile, contact };
-      } else {
-        // Not onboarded yet: the registration creates a profile from the
-        // fields this form collected, with the résumé the user staged.
-        let resume;
-        if (wantsResume && data.resumeUpload !== undefined) {
-          try {
-            resume = await finalizeResumeUpload(data.email, data.resumeUpload);
-          } catch (error) {
-            if (error instanceof ResumeError) {
-              return helpers.createResponse(error.statusCode, { message: error.message });
-            }
-            throw error;
-          }
-        }
-        profile = buildEventProfile(data.email, data.basicInformation, resume ? { resume } : {});
-        blueprint = { profileID: profile.profileID, profile, contact, newProfile: profile };
-      }
+      blueprint = { profileID, profile, contact };
 
-      const useResume = wantsResume &&
+      const dynamicResponses = data.dynamicResponses ?? {};
+      const useResume = dynamicResponses.bp_resume_consent === "Yes" &&
         Boolean(profile.resume?.key || profile.resumeURL);
       const requiresPayment = !event.auth.isAdmin &&
         (eventExists.pricing?.members > 0 || eventExists.pricing?.nonMembers > 0);

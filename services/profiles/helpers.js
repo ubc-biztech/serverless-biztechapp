@@ -9,7 +9,6 @@ import helpers from "../../lib/handlerHelpers.js";
 import {
   MUTABLE_PROFILE_ATTRIBUTES,
   PRIVATE_PROFILE_ATTRIBUTES,
-  PROFILE_TYPES,
   TYPES
 } from "./constants.js";
 import { guardProfilePhone } from "./contact.js";
@@ -63,44 +62,12 @@ const buildProfileItem = (
   viewableMap: PROFILE_VIEWABLE_MAP
 });
 
-const text = (value) => (typeof value === "string" ? value.trim() : "");
-
-// Event forms send year codes; profiles store the onboarding labels.
-const EVENT_YEAR_LABELS = {
-  year1: "1st Year",
-  year2: "2nd Year",
-  year3: "3rd Year",
-  year4: "4th Year",
-  "year5+": "5+ Year",
-  notApplicable: "Other"
-};
-
-/**
- * Builds a profile for someone who registered for an event before onboarding.
- * It only holds what the registration form collected; onboarding fills in the
- * rest later because the caller does not touch the user's onboardingYear.
- */
-export function buildEventProfile(email, basicInformation = {}, privateFields = {}) {
-  const profileType = email.endsWith("@ubcbiztech.com")
-    ? PROFILE_TYPES.EXEC
-    : PROFILE_TYPES.ATTENDEE;
-  return {
-    ...buildProfileItem(humanId(), profileType, {
-      firstName: text(basicInformation.fname),
-      lastName: text(basicInformation.lname),
-      pronouns: text(basicInformation.gender),
-      major: text(basicInformation.major),
-      year: EVENT_YEAR_LABELS[basicInformation.year] ?? text(basicInformation.year)
-    }),
-    ...privateFields
-  };
-}
-
 export async function createProfile(
   email,
   profileType,
   onboardingData = null,
-  privateFields = {}
+  privateFields = {},
+  userFields = {}
 ) {
   const [memberData, userData] = await Promise.all([
     onboardingData
@@ -131,12 +98,27 @@ export async function createProfile(
     ...privateFields
   };
 
+  // Extra user attributes are written in the same transaction as the link.
+  const userSets = Object.keys(userFields).map(
+    (key) => `#${key} = :user_${key}`
+  );
   const updateParams = {
-    UpdateExpression: "set profileID = :profileID, updatedAt = :updatedAt",
+    UpdateExpression: [
+      "set profileID = :profileID, updatedAt = :updatedAt",
+      ...userSets
+    ].join(", "),
     ExpressionAttributeValues: {
       ":profileID": profileID,
-      ":updatedAt": timestamp
+      ":updatedAt": timestamp,
+      ...Object.fromEntries(
+        Object.entries(userFields).map(([key, value]) => [`:user_${key}`, value])
+      )
     },
+    ...(userSets.length > 0 && {
+      ExpressionAttributeNames: Object.fromEntries(
+        Object.keys(userFields).map((key) => [`#${key}`, key])
+      )
+    }),
     ConditionExpression:
       "attribute_exists(id) AND attribute_not_exists(profileID)"
   };

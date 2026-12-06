@@ -68,6 +68,17 @@ functions:
             type: COGNITO_USER_POOLS
             authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
 
+  createBasicProfile:
+    handler: handler.createBasicProfile
+    events:
+      - http:
+          path: profiles/user/basic
+          method: post
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
   createPartialPartnerProfile:
     handler: handler.createPartialPartnerProfile
     events:
@@ -216,8 +227,3 @@ resources:
               Status: Enabled
               Prefix: pending/
               ExpirationInDays: 1
-  Outputs:
-    # Registrations reads this to save résumés from the BluePrint attendee form.
-    ProfileResumeBucketName:
-      Value:
-        Ref: ProfileResumeBucket
