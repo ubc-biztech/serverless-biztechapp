@@ -537,7 +537,7 @@ async function submitRegistration(event, { blueprintAttendee = false, manualAdmi
         eventID: data.eventID,
         year: data.year,
         fname: data.fname,
-        studentId: user.studentId,
+        ...(user.studentId !== undefined && { studentId: user.studentId }),
         basicInformation: data.basicInformation,
         registrationStatus: requiresPayment ? REGISTRATION_STATUS.INCOMPLETE : REGISTRATION_STATUS.REGISTERED,
         applicationStatus: eventExists.isApplicationBased ? "reviewing" : "",
