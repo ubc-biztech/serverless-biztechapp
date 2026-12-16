@@ -40,7 +40,7 @@ function batchEvent(updates, claims = admin) {
   };
 }
 
-function fixture({ event = {}, registrations = [], members = [], profile } = {}) {
+function fixture({ event = {}, registrations = [], members = [], profile, user = {} } = {}) {
   const reads = [];
   const writes = [];
   const emails = [];
@@ -50,7 +50,7 @@ function fixture({ event = {}, registrations = [], members = [], profile } = {})
     async getOne(id, table, key) {
       reads.push({ id, table, key });
       if (id === "blueprint" && table === "biztechEvents") return { id, year: 2027, ...event };
-      if (profile && table === "biztechUsers") return { profileID: "test-profile" };
+      if (profile && table === "biztechUsers") return { profileID: "test-profile", ...user };
       if (id === "hello-hacks" || id === "product+") return { id, year: 2026, ...event };
       if (members.includes(id) && key === undefined) return { id };
       return registrations.find((registration) => registration.id === id) ?? null;
@@ -84,6 +84,7 @@ function fixture({ event = {}, registrations = [], members = [], profile } = {})
 test("Blueprint uses the signed-in identity and writes contact and registration atomically", async () => {
   const { handler, transactions, writes } = fixture({
     event: { registrationFormKey: "blueprint-2027", pricing: { members: 25 } },
+    user: { studentId: "12345678" },
     profile: { resume: { key: "private-object-key" } }
   });
   const response = await handler.postBlueprintAttendee({
@@ -101,6 +102,7 @@ test("Blueprint uses the signed-in identity and writes contact and registration 
   });
   assert.equal(response.statusCode, 201);
   assert.equal(JSON.parse(response.body).registrationStatus, "incomplete");
+  assert.equal(writes[0].studentId, "12345678");
   assert.equal(writes[0].dynamicResponses.bp_resume, "Saved on profile");
   assert.equal(writes[0].blueprintContact.phoneNumber, "+16045550123");
   assert.equal(transactions[0][0].Update.Key.id, "attendee@example.com");
@@ -108,6 +110,25 @@ test("Blueprint uses the signed-in identity and writes contact and registration 
   assert.equal(transactions[0][1].Update.ExpressionAttributeValues[":phone"], "+16045550123");
   assert.equal(transactions[0][2].ConditionCheck.Key.id, "attendee@example.com");
   assert.doesNotMatch(response.body, /16045550123|private-object-key/);
+});
+
+test("Blueprint omits studentId from the DynamoDB update when the account has none", async () => {
+  const { handler, writes, transactions } = fixture({
+    event: { registrationFormKey: "blueprint-2027", pricing: { members: 25 } },
+    profile: {}
+  });
+  const response = await handler.postBlueprintAttendee({
+    requestContext: { authorizer: { claims: { email: "attendee@example.com", email_verified: "true" } } },
+    body: JSON.stringify({
+      eventID: "blueprint", year: 2027, fname: "Attendee", registrationStatus: "registered",
+      basicInformation: {},
+      blueprintContact: { phoneNumber: "+16045550123", allowSmsNotifications: false }
+    })
+  });
+  assert.equal(response.statusCode, 201);
+  assert.equal(transactions.length, 1);
+  // Even an undefined property generates a placeholder before the SDK strips its value.
+  assert.equal(Object.hasOwn(writes[0], "studentId"), false);
 });
 
 test("Blueprint rejects missing authentication and invalid phone numbers before writing", async () => {
