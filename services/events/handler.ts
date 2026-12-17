@@ -31,6 +31,7 @@ import {
   addIdsToRegistrationQuestions,
   buildQaSlackMessage,
   buildQaUpdateExpression,
+  createEventProduct,
   getEventCounts,
   toPublicQuestion,
   validateAnswer,
@@ -209,6 +210,16 @@ export const create = protect(Access.ADMIN, async (event) => {
       item.partnerRegistrationQuestions = addIdsToRegistrationQuestions(
         data.partnerRegistrationQuestions
       );
+    }
+
+    if (Number(item.pricing?.members) > 0 || Number(item.pricing?.nonMembers) > 0) {
+      await createEventProduct({
+        eventId: item.id,
+        year: item.year,
+        name: item.ename || item.id,
+        description: item.description,
+        imageUrl: item.imageUrl
+      });
     }
 
     const res = await db.create(item, EVENTS_TABLE);

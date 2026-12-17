@@ -1,7 +1,9 @@
 import helpers from "../../lib/handlerHelpers";
+import { createStripeProduct } from "../../lib/stripeProducts";
 import { isEmpty, isValidEmail } from "../../lib/utils";
 import { updateHelper } from "../registrations/handler";
 import db from "../../lib/db";
+import { createEventProduct, getEventProductId } from "../events/helpers";
 
 import {
   MEMBERS_TABLE,
@@ -9,7 +11,7 @@ import {
   USER_REGISTRATIONS_TABLE
 } from "../../constants/tables";
 import { PROFILE_TYPES } from "../profiles/constants";
-import { MEMBERSHIP_PRICE } from "./constants";
+import { MEMBERSHIP_PRICE, MEMBERSHIP_PRODUCT } from "./constants";
 
 const stripe = require("stripe")(
   process.env.ENVIRONMENT === "PROD"
@@ -178,7 +180,7 @@ export const webhook = async (event) => {
 
 export const payment = async (event) => {
   try {
-    let data = JSON.parse(event.body);
+    const data = JSON.parse(event.body);
     if (data.email) {
       data.email = data.email.toLowerCase();
     }
@@ -186,6 +188,7 @@ export const payment = async (event) => {
     const isEvent = data.paymentType === "Event";
 
     let unit_amount;
+    let paidEvent;
     if (isEvent) {
       // determine price for event based on Biztech membership status
       const [event, member] = await Promise.all([
@@ -205,29 +208,26 @@ export const payment = async (event) => {
         isMember || samePricing ? "" : "(Non-member)"
       }`;
 
-      data = {
-        ...data,
-        paymentImages: [event.imageUrl]
-      };
+      paidEvent = event;
     } else {
       // determine price for membership based on UBC student status
       const isUBCStudent = data.education === "UBC";
       unit_amount = isUBCStudent ? MEMBERSHIP_PRICE - 300 : MEMBERSHIP_PRICE;
     }
+    // determine productId by checking if product is event registration or membership
+    const productId = paidEvent
+      ? getEventProductId(paidEvent.id, paidEvent.year)
+      : MEMBERSHIP_PRODUCT.id;
 
-    const { paymentImages } = data;
     delete data.paymentImages; // remove from metadata
 
-    const session = await stripe.checkout.sessions.create({
+    const createCheckoutSession = () => stripe.checkout.sessions.create({
       payment_method_types: ["card"],
       line_items: [
         {
           price_data: {
             currency: "CAD",
-            product_data: {
-              name: data.paymentName,
-              images: paymentImages
-            },
+            product: productId,
             unit_amount
           },
           quantity: 1
@@ -239,6 +239,25 @@ export const payment = async (event) => {
       cancel_url: data.cancel_url,
       expires_at: Math.round(new Date().getTime() / 1000) + 1800,
       allow_promotion_codes: true
+    });
+
+    /** Creates a checkout session with a fallback if product does not exist yet */
+    const session = await createCheckoutSession().catch(async (error) => {
+      if (error?.code !== "resource_missing") throw error;
+
+      if (paidEvent) {
+        await createEventProduct({
+          eventId: paidEvent.id,
+          year: paidEvent.year,
+          name: paidEvent.ename || paidEvent.id,
+          description: paidEvent.description,
+          imageUrl: paidEvent.imageUrl
+        });
+      } else {
+        await createStripeProduct(stripe, MEMBERSHIP_PRODUCT);
+      }
+
+      return createCheckoutSession();
     });
 
     if (isEvent) {
