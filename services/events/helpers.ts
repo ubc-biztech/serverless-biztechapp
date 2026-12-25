@@ -4,11 +4,14 @@ import registrationHelpers from "../registrations/helpers.js";
 import type {
   RegistrationQuestion,
   RegistrationQuestionWithId,
+  SubCheckIn,
 } from "./types";
 
 export const QA_CATEGORIES = new Set<string>(["Career", "Tech", "Networking", "General", "Other"]);
 export const MAX_QUESTION_LENGTH = 500;
 export const MAX_ANSWER_LENGTH = 2000;
+export const MAX_SUB_CHECK_INS = 50;
+export const MAX_SUB_CHECK_IN_LABEL_LENGTH = 80;
 
 /** Emails that must never reach the public Q&A response. */
 const PRIVATE_QA_FIELDS = ["authorId", "updatedBy", "pinnedBy", "upvotedBy"] as const;
@@ -37,6 +40,31 @@ export function addIdsToRegistrationQuestions(
     ...question,
     questionId: question.questionId ?? uuidv4(),
   }));
+}
+
+/**
+ * Validates an event's sub-check-ins and gives new ones an ID. 
+ * Throws a 400 response.
+ */
+export function normalizeSubCheckIns(raw: unknown): SubCheckIn[] {
+  const fail = (message: string) => helpers.createResponse(400, { message });
+  if (!Array.isArray(raw)) throw fail("subCheckIns must be an array.");
+  if (raw.length > MAX_SUB_CHECK_INS) {
+    throw fail(`An event can have up to ${MAX_SUB_CHECK_INS} sub-check-ins.`);
+  }
+
+  const ids = new Set<string>();
+  return raw.map((item) => {
+    const label = typeof item?.label === "string" ? item.label.trim() : "";
+    if (!label || label.length > MAX_SUB_CHECK_IN_LABEL_LENGTH) {
+      throw fail(`Each sub-check-in needs a name of up to ${MAX_SUB_CHECK_IN_LABEL_LENGTH} characters.`);
+    }
+    const id = item.id ?? uuidv4();
+    if (typeof id !== "string" || !/^[\w-]{1,64}$/.test(id)) throw fail("Invalid sub-check-in ID.");
+    if (ids.has(id)) throw fail("Sub-check-in IDs must be unique.");
+    ids.add(id);
+    return { id, label };
+  });
 }
 
 /** Validates path params for event routes. Returns id, year, eventIDYear or throws. */

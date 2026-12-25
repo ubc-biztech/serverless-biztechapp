@@ -37,6 +37,12 @@ export interface EventPageConfig {
   modules?: EventPageModule[];
 }
 
+/** Something execs check attendees into during an event, such as lunch or a workshop. */
+export interface SubCheckIn {
+  id: string;
+  label: string;
+}
+
 /** POST /events/ request body. */
 export interface CreateEventBody {
   id: string;
@@ -74,6 +80,7 @@ export interface CreateEventBody {
   isApplicationBased?: boolean;
   nonBizTechAllowed?: boolean;
   eventPage?: EventPageConfig;
+  subCheckIns?: SubCheckIn[];
   [key: string]: unknown;
 }
 
@@ -122,6 +129,7 @@ export interface EventRecord {
   isApplicationBased?: boolean;
   nonBizTechAllowed?: boolean;
   eventPage?: EventPageConfig;
+  subCheckIns?: SubCheckIn[];
   [key: string]: unknown;
 }
 

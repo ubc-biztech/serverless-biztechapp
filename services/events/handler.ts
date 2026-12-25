@@ -32,6 +32,7 @@ import {
   buildQaSlackMessage,
   buildQaUpdateExpression,
   getEventCounts,
+  normalizeSubCheckIns,
   toPublicQuestion,
   validateAnswer,
   validateCategory,
@@ -81,6 +82,9 @@ export const create = protect(Access.ADMIN, async (event) => {
     const data = JSON.parse(event.body as string) as CreateEventBody;
     if (data.btxEnabled !== undefined && typeof data.btxEnabled !== "boolean") {
       return helpers.createResponse(400, { message: "btxEnabled must be a boolean." });
+    }
+    if (data.subCheckIns !== undefined) {
+      data.subCheckIns = normalizeSubCheckIns(data.subCheckIns);
     }
     if (data.hasOwnProperty("attendeeFeedbackQuestions") &&
       !Array.isArray(data.attendeeFeedbackQuestions)) {
@@ -193,6 +197,7 @@ export const create = protect(Access.ADMIN, async (event) => {
       isApplicationBased: data.isApplicationBased,
       nonBizTechAllowed: data.nonBizTechAllowed,
       eventPage: data.eventPage,
+      subCheckIns: data.subCheckIns,
       attendeeFeedbackEnabled,
       partnerFeedbackEnabled,
       attendeeFeedbackQuestions: normalizedAttendeeQuestions,
@@ -221,6 +226,7 @@ export const create = protect(Access.ADMIN, async (event) => {
 
     return response;
   } catch (err) {
+    if (isApiResponse(err)) return err;
     console.error(err);
     return helpers.createResponse(500, { message: errorMessage(err) });
   }
@@ -294,6 +300,9 @@ export const update = protect(Access.ADMIN, async (event) => {
     const data = JSON.parse(event.body as string) as UpdateEventBody;
     if (data.btxEnabled !== undefined && typeof data.btxEnabled !== "boolean") {
       return helpers.createResponse(400, { message: "btxEnabled must be a boolean." });
+    }
+    if (data.subCheckIns !== undefined) {
+      data.subCheckIns = normalizeSubCheckIns(data.subCheckIns);
     }
     if (data.hasOwnProperty("attendeeFeedbackQuestions") &&
       !Array.isArray(data.attendeeFeedbackQuestions)) {
@@ -430,6 +439,7 @@ export const update = protect(Access.ADMIN, async (event) => {
 
     return response;
   } catch (err) {
+    if (isApiResponse(err)) return err;
     console.error(err);
     return helpers.createResponse(500, { message: errorMessage(err) });
   }
