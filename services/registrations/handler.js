@@ -247,7 +247,8 @@ export async function updateHelper(
 
 function removeDefaultKeys(data) {
   const formResponse = data;
-  const ignoreKeys = ["eventID", "year", "email", "blueprintContact"];
+  // subCheckIns only changes through putSubCheckIn: the routes using this helper include public ones.
+  const ignoreKeys = ["eventID", "year", "email", "blueprintContact", "subCheckIns"];
 
   Object.keys(formResponse).forEach(function (key) {
     if (ignoreKeys.includes(key)) delete formResponse[key];
@@ -917,6 +918,95 @@ export const massUpdate = protect(Access.ADMIN, async (event) => {
   }
 });
 
+const SUB_CHECK_IN_BLOCKED_STATUSES = [
+  REGISTRATION_STATUS.CANCELLED,
+  REGISTRATION_STATUS.WAITLIST
+];
+
+/**
+ * Check one attendee in or out of one of an event's sub-check-ins.
+ * The registration stores the checked IDs as a string set.
+ *
+ * Body: { email, eventID, year, subCheckInId, checkedIn }
+ */
+export const putSubCheckIn = protect(Access.ADMIN, async (event) => {
+  try {
+    let data;
+    try {
+      data = JSON.parse(event.body);
+    } catch {
+      data = null;
+    }
+    const { eventID, year, subCheckInId, checkedIn } = data ?? {};
+    const email = typeof data?.email === "string" ? data.email.trim().toLowerCase() : "";
+    if (
+      !isValidEmail(email) ||
+      typeof eventID !== "string" || !eventID ||
+      !Number.isInteger(year) ||
+      typeof subCheckInId !== "string" || !subCheckInId ||
+      typeof checkedIn !== "boolean"
+    ) {
+      return helpers.createResponse(400, {
+        message: "Provide a valid email, eventID, year, subCheckInId and checkedIn."
+      });
+    }
+
+    const key = { id: email, "eventID;year": `${eventID};${year}` };
+    const [existingEvent, registration] = await Promise.all([
+      db.getOne(eventID, EVENTS_TABLE, { year }),
+      db.getOne(email, USER_REGISTRATIONS_TABLE, { "eventID;year": key["eventID;year"] })
+    ]);
+    if (!existingEvent) {
+      return helpers.createResponse(404, { message: "Event not found." });
+    }
+    if (!registration) {
+      return helpers.createResponse(404, { message: "This person is not registered for this event." });
+    }
+    if (checkedIn) {
+      if (!existingEvent.subCheckIns?.some(({ id }) => id === subCheckInId)) {
+        return helpers.createResponse(404, { message: "This sub-check-in no longer exists on the event." });
+      }
+      if (SUB_CHECK_IN_BLOCKED_STATUSES.includes(registration.registrationStatus)) {
+        return helpers.createResponse(409, {
+          message: "Cancelled and waitlisted registrations cannot be checked in."
+        });
+      }
+    }
+
+    const result = await db.updateDBCustom({
+      TableName: USER_REGISTRATIONS_TABLE + (process.env.ENVIRONMENT || ""),
+      Key: key,
+      UpdateExpression: `SET updatedAt = :now ${checkedIn ? "ADD" : "DELETE"} subCheckIns :ids`,
+      // Re-check the status in the write itself, in case it changed since the read above.
+      ConditionExpression: "attribute_exists(id)" +
+        (checkedIn ? " AND NOT registrationStatus IN (:cancelled, :waitlist)" : ""),
+      ExpressionAttributeValues: {
+        ":now": Date.now(),
+        ":ids": new Set([subCheckInId]),
+        ...(checkedIn && {
+          ":cancelled": REGISTRATION_STATUS.CANCELLED,
+          ":waitlist": REGISTRATION_STATUS.WAITLIST
+        })
+      },
+      ReturnValues: "ALL_NEW"
+    });
+
+    return helpers.createResponse(200, {
+      subCheckInId,
+      checkedIn,
+      subCheckIns: [...(result.Attributes?.subCheckIns ?? [])]
+    });
+  } catch (err) {
+    if (err?.type === "ConditionalCheckFailedException") {
+      return helpers.createResponse(409, {
+        message: "This registration changed. Refresh and try again."
+      });
+    }
+    console.error("Sub-check-in update failed", err);
+    return helpers.createResponse(500, { message: "Could not update the sub-check-in." });
+  }
+});
+
 // Return list of entries with the matching id
 export const get = async (event, ctx, callback) => {
   try {
@@ -982,8 +1072,11 @@ export const get = async (event, ctx, callback) => {
 
     const response = helpers.createResponse(200, {
       size: registrations.length,
-      data: registrations.map(({ blueprintContact, ...registration }) => {
-        if (!blueprintContact || !event.auth?.isAdmin) return registration;
+      data: registrations.map(({ blueprintContact, subCheckIns, ...registration }) => {
+        if (!event.auth?.isAdmin) return registration;
+        // DynamoDB returns a string set as a Set, which JSON would serialize as {}.
+        if (subCheckIns) registration.subCheckIns = [...subCheckIns];
+        if (!blueprintContact) return registration;
         return {
           ...registration,
           dynamicResponses: {
