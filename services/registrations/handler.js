@@ -15,7 +15,7 @@ import {
 import { guardProfilePhone, normalizeProfileContact } from "../profiles/contact.js";
 import SESEmailService from "./EmailService/SESEmailService";
 import awsConfig from "../../lib/config";
-import { REGISTRATION_STATUS, STATUS_FIELD } from "./constants";
+import { REGISTRATION_STATUS, STATUS_FIELD, TOUR_ID_PREFIX } from "./constants";
 
 // const CHECKIN_COUNT_SANITY_CHECK = 500;
 
@@ -46,6 +46,12 @@ const summarizePartnerRegistrationResults = (results) => {
       failed: 0
     }
   );
+};
+
+const maybeRejectTour = (eventID) => {
+  if (eventID.startsWith(TOUR_ID_PREFIX)) {
+    throw helpers.createResponse(400, { message: "Office tour registrations must be changed using the tour endpoints." });
+  }
 };
 
 // BatchWrite cannot do conditions, so a txn blocks deleting a registration that is on a team
@@ -115,6 +121,8 @@ export async function updateHelper(
       data
     );
   }
+
+  maybeRejectTour(eventID);
 
   if (data.isPartner !== undefined) {
     data.isPartner = Boolean(data.isPartner);
@@ -1038,6 +1046,8 @@ export const del = protect(Access.USER, async (event, ctx, callback) => {
       }
     });
 
+    maybeRejectTour(data.eventID);
+
     const eventIDAndYear = data.eventID + ";" + data.year;
 
     const eventRecord = await db.getOne(data.eventID, EVENTS_TABLE, { year: data.year });
@@ -1080,6 +1090,8 @@ export const delMany = protect(Access.ADMIN, async (event, ctx, callback) => {
         type: "number"
       }
     });
+
+    maybeRejectTour(data.eventID);
 
     if (!Array.isArray(data.ids))
       throw helpers.inputError("Ids must be an array", data.ids);
