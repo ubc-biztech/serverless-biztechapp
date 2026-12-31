@@ -138,6 +138,7 @@ export interface ScanFilters {
   FilterExpression?: string;
   ExpressionAttributeValues?: Record<string, unknown>;
   ExpressionAttributeNames?: Record<string, string>;
+  ConsistentRead?: boolean;
 }
 
 export interface DynamoErrorResponse {
