@@ -193,6 +193,7 @@ export const create = protect(Access.ADMIN, async (event) => {
       isApplicationBased: data.isApplicationBased,
       nonBizTechAllowed: data.nonBizTechAllowed,
       eventPage: data.eventPage,
+      tour: data.tour,
       attendeeFeedbackEnabled,
       partnerFeedbackEnabled,
       attendeeFeedbackQuestions: normalizedAttendeeQuestions,

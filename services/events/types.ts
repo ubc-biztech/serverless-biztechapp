@@ -37,6 +37,14 @@ export interface EventPageConfig {
   modules?: EventPageModule[];
 }
 
+export interface TourConfig {
+  companyName?: string;
+  topic?: string;
+  locationArea?: string;
+  status?: "open" | "closed" | "cancelled";
+  approvalLimit?: number;
+}
+
 /** POST /events/ request body. */
 export interface CreateEventBody {
   id: string;
@@ -74,6 +82,7 @@ export interface CreateEventBody {
   isApplicationBased?: boolean;
   nonBizTechAllowed?: boolean;
   eventPage?: EventPageConfig;
+  tour?: TourConfig;
   [key: string]: unknown;
 }
 
@@ -122,6 +131,8 @@ export interface EventRecord {
   isApplicationBased?: boolean;
   nonBizTechAllowed?: boolean;
   eventPage?: EventPageConfig;
+  tour?: TourConfig;
+  acceptedCount?: number;
   [key: string]: unknown;
 }
 
