@@ -43,3 +43,6 @@ export const BTX_HOLDINGS_TABLE = "bizBtxHoldings";
 export const BTX_TRADES_TABLE = "bizBtxTrades";
 export const BTX_SOCKETS_TABLE = "bizBtxSockets";
 export const BTX_PRICES_TABLE = "bizBtxPrices";
+
+export const COFFEE_CHATS_TABLE = "bizCoffeeChats";
+export const COFFEE_CHAT_SLOTS_TABLE = "bizCoffeeChatSlots";

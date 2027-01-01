@@ -1,0 +1,126 @@
+import { GetCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import type { QueryCommandInput } from "@aws-sdk/lib-dynamodb";
+import docClient from "../../lib/docClient.js";
+import res from "../../lib/responseHelpers";
+import type { APIGatewayResponse } from "../../lib/types";
+import type { AuthEvent } from "../../lib/auth";
+import {
+  EVENTS_TABLE,
+  USERS_TABLE,
+  USER_REGISTRATIONS_TABLE
+} from "../../constants/tables";
+import { REGISTRANT_STATUSES } from "./constants";
+import type { Caller, CoffeeChatConfig, EventKey } from "./types";
+
+export const table = (name: string): string =>
+  name + (process.env.ENVIRONMENT || "");
+
+// Handlers throw these; `handle` returns them as the response.
+export const fail = (
+  statusCode: number,
+  code: string,
+  message: string
+): APIGatewayResponse => res.send(statusCode, { code, message });
+
+export const handle =
+  (fn: (event: AuthEvent) => Promise<APIGatewayResponse>) =>
+    async (event: AuthEvent): Promise<APIGatewayResponse> => {
+      try {
+        return await fn(event);
+      } catch (err) {
+        if (err && typeof err === "object" && "statusCode" in err) {
+          return err as APIGatewayResponse;
+        }
+        console.error(err);
+        return res.send(502, { message: "Internal server error" });
+      }
+    };
+
+export const parseBody = <T>(event: AuthEvent): T => {
+  try {
+    return JSON.parse(event.body || "{}") as T;
+  } catch {
+    throw fail(406, "INVALID_BODY", "Request body must be JSON");
+  }
+};
+
+export const isConditionalFailure = (err: unknown): boolean =>
+  (err as { name?: string })?.name === "ConditionalCheckFailedException";
+
+export const getEventKey = (event: AuthEvent): EventKey => {
+  const eventID = event.pathParameters?.eventID;
+  const year = Number(event.pathParameters?.year);
+  if (!eventID || !Number.isInteger(year)) {
+    throw fail(406, "INVALID_PATH", "eventID and a numeric year are required");
+  }
+  return { eventID, year, key: `${eventID};${year}` };
+};
+
+export const queryAll = async <T = Record<string, unknown>>(
+  input: QueryCommandInput
+): Promise<T[]> => {
+  const items: T[] = [];
+  let ExclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const out = await docClient.send(
+      new QueryCommand({ ...input, ExclusiveStartKey })
+    );
+    items.push(...((out.Items || []) as T[]));
+    ExclusiveStartKey = out.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  return items;
+};
+
+export const getConfig = async ({
+  eventID,
+  year
+}: EventKey): Promise<CoffeeChatConfig> => {
+  const { Item } = await docClient.send(
+    new GetCommand({
+      TableName: table(EVENTS_TABLE),
+      Key: { id: eventID, year },
+      ProjectionExpression: "coffeeChat"
+    })
+  );
+  if (!Item) throw fail(404, "EVENT_NOT_FOUND", "Event not found");
+  if (!Item.coffeeChat) {
+    throw fail(404, "NOT_SET_UP", "Coffee chats are not set up for this event");
+  }
+  return Item.coffeeChat as CoffeeChatConfig;
+};
+
+// Resolves the signed-in user to a profile and requires a registration.
+export const getCaller = async (
+  event: AuthEvent,
+  eventKey: EventKey
+): Promise<Caller> => {
+  const email = event.auth!.email;
+  const [user, registration] = await Promise.all([
+    docClient.send(
+      new GetCommand({ TableName: table(USERS_TABLE), Key: { id: email } })
+    ),
+    docClient.send(
+      new GetCommand({
+        TableName: table(USER_REGISTRATIONS_TABLE),
+        Key: { id: email, "eventID;year": eventKey.key }
+      })
+    )
+  ]);
+  const profileID = user.Item?.profileID as string | undefined;
+  if (!profileID) throw fail(403, "NO_PROFILE", "You need a profile first");
+  if (!REGISTRANT_STATUSES.has(registration.Item?.registrationStatus)) {
+    throw fail(403, "NOT_REGISTERED", "You are not registered for this event");
+  }
+  return { email, profileID };
+};
+
+// Slot rows are keyed "profileID#slotID" within the event partition.
+export const slotRowKey = (profileID: string, slotID: string): string =>
+  `${profileID}#${slotID}`;
+
+export const parseSlotRowKey = (
+  sk: string
+): { profileID: string; slotID: string } => {
+  const i = sk.indexOf("#");
+  return { profileID: sk.slice(0, i), slotID: sk.slice(i + 1) };
+};

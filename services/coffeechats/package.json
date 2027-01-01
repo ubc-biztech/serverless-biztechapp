@@ -1,0 +1,7 @@
+{
+  "name": "biztechapi-coffeechats",
+  "version": "1.0.0",
+  "scripts": {
+    "prestart": "node ../../scripts/fix-sls-offline.js"
+  }
+}
