@@ -1,5 +1,13 @@
-import { GetCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import type { QueryCommandInput } from "@aws-sdk/lib-dynamodb";
+import {
+  BatchGetCommand,
+  GetCommand,
+  QueryCommand,
+  UpdateCommand
+} from "@aws-sdk/lib-dynamodb";
+import type {
+  BatchGetCommandOutput,
+  QueryCommandInput
+} from "@aws-sdk/lib-dynamodb";
 import docClient from "../../lib/docClient.js";
 import res from "../../lib/responseHelpers";
 import type { APIGatewayResponse } from "../../lib/types";
@@ -8,6 +16,7 @@ import {
   COFFEE_CHATS_TABLE,
   COFFEE_CHAT_SLOTS_TABLE,
   EVENTS_TABLE,
+  PROFILES_TABLE,
   USERS_TABLE,
   USER_REGISTRATIONS_TABLE
 } from "../../constants/tables";
@@ -17,6 +26,7 @@ import type {
   Caller,
   CoffeeChatConfig,
   EventKey,
+  Person,
   SlotRow
 } from "./types";
 
@@ -215,4 +225,42 @@ export const closePendingInSlot = async (
     }
   }
   return closed;
+};
+
+// BatchGet in chunks of 100, retrying unprocessed keys.
+export const batchGet = async <T = Record<string, unknown>>(
+  tableName: string,
+  keys: Record<string, unknown>[]
+): Promise<T[]> => {
+  const items: T[] = [];
+  for (let i = 0; i < keys.length; i += 100) {
+    let pending: Record<string, unknown>[] | undefined = keys.slice(i, i + 100);
+    while (pending?.length) {
+      const out: BatchGetCommandOutput = await docClient.send(
+        new BatchGetCommand({ RequestItems: { [tableName]: { Keys: pending } } })
+      );
+      items.push(...((out.Responses?.[tableName] || []) as T[]));
+      pending = out.UnprocessedKeys?.[tableName]?.Keys;
+    }
+  }
+  return items;
+};
+
+const toPerson = (profile: Record<string, string>): Person => ({
+  profileID: profile.profileID,
+  name: [profile.fname, profile.lname].filter(Boolean).join(" "),
+  type: profile.profileType === "PARTNER" ? "partner" : "attendee",
+  title: [profile.position, profile.company].filter(Boolean).join(", ") || undefined,
+  profilePictureURL: profile.profilePictureURL || undefined
+});
+
+export const getPeople = async (
+  profileIDs: string[]
+): Promise<Map<string, Person>> => {
+  const unique = [...new Set(profileIDs)];
+  const profiles = await batchGet<Record<string, string>>(
+    table(PROFILES_TABLE),
+    unique.map((id) => ({ compositeID: `PROFILE#${id}`, type: "PROFILE" }))
+  );
+  return new Map(profiles.map((p) => [p.profileID, toPerson(p)]));
 };

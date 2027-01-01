@@ -49,13 +49,17 @@ provider:
     - Effect: Allow
       Action:
         - dynamodb:GetItem
+        - dynamodb:BatchGetItem
       Resource:
         - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechUsers${self:provider.environment.ENVIRONMENT}"
+        - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechProfiles${self:provider.environment.ENVIRONMENT}"
     - Effect: Allow
       Action:
         - dynamodb:GetItem
+        - dynamodb:Query
       Resource:
         - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechRegistrations${self:provider.environment.ENVIRONMENT}"
+        - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechRegistrations${self:provider.environment.ENVIRONMENT}/index/event-query"
 
 custom: ${file(../../serverless.common.yml):custom}
 
@@ -114,6 +118,22 @@ functions:
       - http:
           path: coffeechats/{eventID}/{year}/admin/config
           method: put
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
+  coffeeChatGetDirectory:
+    handler: handler.getDirectory
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/directory
+          method: get
           request:
             parameters:
               paths:

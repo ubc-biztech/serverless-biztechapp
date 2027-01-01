@@ -2,22 +2,31 @@ import { DeleteCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import docClient from "../../lib/docClient.js";
 import { protect, Access } from "../../lib/auth";
 import res from "../../lib/responseHelpers";
-import { COFFEE_CHAT_SLOTS_TABLE } from "../../constants/tables";
 import {
+  COFFEE_CHAT_SLOTS_TABLE,
+  USERS_TABLE,
+  USER_REGISTRATIONS_TABLE
+} from "../../constants/tables";
+import { REGISTRANT_STATUSES } from "./constants";
+import {
+  batchGet,
   buildAvailability,
   closePendingInSlot,
   fail,
   getCaller,
   getConfig,
   getEventKey,
+  getPeople,
   getSlotRows,
   handle,
   isConditionalFailure,
   parseBody,
   parseSlotRowKey,
+  queryAll,
   slotRowKey,
   table
 } from "./helpers";
+import type { DirectoryPerson, SlotRow } from "./types";
 
 export const getSlots = protect(
   Access.USER,
@@ -26,6 +35,62 @@ export const getSlots = protect(
     await getCaller(event, eventKey);
     const { requestsOpen, slots } = await getConfig(eventKey);
     return res.ok({ requestsOpen, slots });
+  })
+);
+
+// Everyone registered for the event, with the slots they're free in.
+export const getDirectory = protect(
+  Access.USER,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const caller = await getCaller(event, eventKey);
+    await getConfig(eventKey);
+
+    const [registrations, slotRows] = await Promise.all([
+      queryAll<Record<string, string>>({
+        TableName: table(USER_REGISTRATIONS_TABLE),
+        IndexName: "event-query",
+        KeyConditionExpression: "#event = :event",
+        ExpressionAttributeNames: { "#event": "eventID;year" },
+        ExpressionAttributeValues: { ":event": eventKey.key }
+      }),
+      queryAll<SlotRow>({
+        TableName: table(COFFEE_CHAT_SLOTS_TABLE),
+        KeyConditionExpression: "#pk = :pk",
+        ExpressionAttributeNames: { "#pk": "eventID;year" },
+        ExpressionAttributeValues: { ":pk": eventKey.key }
+      })
+    ]);
+    const emails = registrations
+      .filter((r) => REGISTRANT_STATUSES.has(r.registrationStatus))
+      .map((r) => ({ id: r.id }));
+    const users = await batchGet<Record<string, string>>(
+      table(USERS_TABLE),
+      emails
+    );
+    const profileIDs = users
+      .map((u) => u.profileID)
+      .filter((id) => id && id !== caller.profileID);
+    const people = await getPeople(profileIDs);
+
+    const freeSlots = new Map<string, string[]>();
+    for (const row of slotRows) {
+      if (row.status !== "free") continue;
+      const { profileID, slotID } = parseSlotRowKey(row["profileID#slotID"]);
+      freeSlots.set(profileID, [...(freeSlots.get(profileID) || []), slotID]);
+    }
+
+    const directory: DirectoryPerson[] = [...people.values()]
+      .map((person) => ({
+        ...person,
+        freeSlotIDs: freeSlots.get(person.profileID) || []
+      }))
+      .sort(
+        (a, b) =>
+          Number(b.type === "partner") - Number(a.type === "partner") ||
+          a.name.localeCompare(b.name)
+      );
+    return res.ok({ people: directory });
   })
 );
 

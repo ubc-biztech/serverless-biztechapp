@@ -38,3 +38,13 @@ export type AvailabilityItem = Slot & {
   status: SlotRowStatus | "none";
   chatID?: string;
 };
+
+export type Person = {
+  profileID: string;
+  name: string;
+  type: "attendee" | "partner";
+  title?: string;
+  profilePictureURL?: string;
+};
+
+export type DirectoryPerson = Person & { freeSlotIDs: string[] };
