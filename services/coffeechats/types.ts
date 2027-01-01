@@ -22,3 +22,19 @@ export type Caller = {
   email: string;
   profileID: string;
 };
+
+export type SlotRowStatus = "free" | "booked" | "blocked";
+
+// One row per person per slot they've marked. No row means unavailable.
+export type SlotRow = {
+  "eventID;year": string;
+  "profileID#slotID": string;
+  status: SlotRowStatus;
+  chatID?: string;
+  updatedAt: number;
+};
+
+export type AvailabilityItem = Slot & {
+  status: SlotRowStatus | "none";
+  chatID?: string;
+};

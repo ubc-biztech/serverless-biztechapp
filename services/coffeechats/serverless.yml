@@ -76,6 +76,38 @@ functions:
             type: COGNITO_USER_POOLS
             authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
 
+  coffeeChatGetMyAvailability:
+    handler: handler.getMyAvailability
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/me/availability
+          method: get
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
+  coffeeChatUpdateMyAvailability:
+    handler: handler.updateMyAvailability
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/me/availability
+          method: put
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
   coffeeChatUpdateConfig:
     handler: admin.updateConfig
     events:
