@@ -1,0 +1,183 @@
+import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { v4 as uuidv4 } from "uuid";
+import docClient from "../../lib/docClient.js";
+import { protect, Access } from "../../lib/auth";
+import res from "../../lib/responseHelpers";
+import {
+  COFFEE_CHATS_TABLE,
+  COFFEE_CHAT_SLOTS_TABLE,
+  USERS_TABLE,
+  USER_REGISTRATIONS_TABLE
+} from "../../constants/tables";
+import {
+  EXPIRY_MINUTES,
+  INBOUND_CAP,
+  NOTE_MAX_WORDS,
+  REGISTRANT_STATUSES
+} from "./constants";
+import {
+  batchGet,
+  effectiveStatus,
+  fail,
+  getCaller,
+  getChatsFor,
+  getConfig,
+  getEventKey,
+  getPeople,
+  handle,
+  parseBody,
+  queryAll,
+  slotRowKey,
+  table,
+  toChatView
+} from "./helpers";
+import { notify } from "./notify";
+import type { CoffeeChat, EventKey, SlotRow } from "./types";
+
+type CreateRequestBody = {
+  requesteeProfileID?: string;
+  slotID?: string;
+  note?: string;
+};
+
+const isRegistered = async (
+  eventKey: EventKey,
+  profileID: string
+): Promise<boolean> => {
+  const [user] = await queryAll<Record<string, string>>({
+    TableName: table(USERS_TABLE),
+    IndexName: "profileID-index",
+    KeyConditionExpression: "profileID = :profileID",
+    ExpressionAttributeValues: { ":profileID": profileID }
+  });
+  if (!user) return false;
+  const { Item } = await docClient.send(
+    new GetCommand({
+      TableName: table(USER_REGISTRATIONS_TABLE),
+      Key: { id: user.id, "eventID;year": eventKey.key }
+    })
+  );
+  return REGISTRANT_STATUSES.has(Item?.registrationStatus);
+};
+
+export const createRequest = protect(
+  Access.USER,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const me = await getCaller(event, eventKey);
+    const { requesteeProfileID, slotID, note } =
+      parseBody<CreateRequestBody>(event);
+    if (!requesteeProfileID || !slotID) {
+      throw fail(406, "INVALID_BODY", "requesteeProfileID and slotID are required");
+    }
+    if (requesteeProfileID === me.profileID) {
+      throw fail(406, "SELF_REQUEST", "You can't request a chat with yourself");
+    }
+    if (
+      note !== undefined &&
+      (typeof note !== "string" ||
+        note.trim().split(/\s+/).length > NOTE_MAX_WORDS)
+    ) {
+      throw fail(406, "NOTE_TOO_LONG", `Notes are ${NOTE_MAX_WORDS} words max`);
+    }
+
+    const config = await getConfig(eventKey);
+    if (!config.requestsOpen) {
+      throw fail(409, "REQUESTS_CLOSED", "Requests are closed");
+    }
+    const slot = config.slots.find((s) => s.slotID === slotID);
+    if (!slot) throw fail(406, "UNKNOWN_SLOT", `Unknown slot ${slotID}`);
+    const now = Date.now();
+    if (slot.startTime <= now) {
+      throw fail(409, "SLOT_STARTED", "That slot has already started");
+    }
+
+    if (!(await isRegistered(eventKey, requesteeProfileID))) {
+      throw fail(404, "PERSON_NOT_FOUND", "That person isn't at this event");
+    }
+
+    // Both people must be free in the slot.
+    const rows = await batchGet<SlotRow>(
+      table(COFFEE_CHAT_SLOTS_TABLE),
+      [me.profileID, requesteeProfileID].map((id) => ({
+        "eventID;year": eventKey.key,
+        "profileID#slotID": slotRowKey(id, slotID)
+      }))
+    );
+    const isFree = (id: string) =>
+      rows.some(
+        (r) =>
+          r["profileID#slotID"] === slotRowKey(id, slotID) &&
+          r.status === "free"
+      );
+    if (!isFree(me.profileID)) {
+      throw fail(409, "YOU_ARE_NOT_FREE", "Mark yourself free in this slot first");
+    }
+    if (!isFree(requesteeProfileID)) {
+      throw fail(409, "NOT_AVAILABLE", "They aren't free in this slot");
+    }
+
+    // One pending request per slot, and one open chat per pair.
+    const outbound = await getChatsFor(eventKey, me.profileID, "requester");
+    const open = outbound.filter((c) =>
+      ["pending", "accepted"].includes(effectiveStatus(c, now))
+    );
+    if (open.some((c) => c.status === "pending" && c.slotID === slotID)) {
+      throw fail(409, "DUPLICATE_SLOT", "You already have a request out for this slot");
+    }
+    if (open.some((c) => c.requesteeProfileID === requesteeProfileID)) {
+      throw fail(409, "DUPLICATE_PAIR", "You already have a chat with them");
+    }
+
+    const inbound = await getChatsFor(eventKey, requesteeProfileID, "requestee");
+    const waiting = inbound.filter((c) => effectiveStatus(c, now) === "pending");
+    if (waiting.length >= INBOUND_CAP) {
+      throw fail(409, "INBOUND_CAP_REACHED", "They have too many pending requests");
+    }
+
+    const chat: CoffeeChat = {
+      id: uuidv4(),
+      "eventID;year": eventKey.key,
+      requesterProfileID: me.profileID,
+      requesteeProfileID,
+      slotID,
+      note: note?.trim() || undefined,
+      status: "pending",
+      createdAt: now,
+      expiresAt: Math.min(now + EXPIRY_MINUTES * 60 * 1000, slot.startTime),
+      updatedAt: now
+    };
+    await docClient.send(
+      new PutCommand({
+        TableName: table(COFFEE_CHATS_TABLE),
+        Item: chat,
+        ConditionExpression: "attribute_not_exists(id)"
+      })
+    );
+    await notify(requesteeProfileID, "REQUEST_RECEIVED", chat);
+
+    const people = await getPeople([requesteeProfileID]);
+    return res.created({ chat: toChatView(chat, me.profileID, people, config) });
+  })
+);
+
+// The caller's chats for the event, both sent and received, newest first.
+export const getRequests = protect(
+  Access.USER,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const me = await getCaller(event, eventKey);
+    const [config, sent, received] = await Promise.all([
+      getConfig(eventKey),
+      getChatsFor(eventKey, me.profileID, "requester"),
+      getChatsFor(eventKey, me.profileID, "requestee")
+    ]);
+    const chats = [...sent, ...received].sort((a, b) => b.createdAt - a.createdAt);
+    const people = await getPeople(
+      chats.flatMap((c) => [c.requesterProfileID, c.requesteeProfileID])
+    );
+    return res.ok({
+      requests: chats.map((c) => toChatView(c, me.profileID, people, config))
+    });
+  })
+);

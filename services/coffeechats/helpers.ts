@@ -24,6 +24,8 @@ import { REGISTRANT_STATUSES } from "./constants";
 import type {
   AvailabilityItem,
   Caller,
+  ChatView,
+  CoffeeChat,
   CoffeeChatConfig,
   EventKey,
   Person,
@@ -263,4 +265,51 @@ export const getPeople = async (
     unique.map((id) => ({ compositeID: `PROFILE#${id}`, type: "PROFILE" }))
   );
   return new Map(profiles.map((p) => [p.profileID, toPerson(p)]));
+};
+
+// Pending chats past expiresAt read as expired even before the expire job runs.
+export const effectiveStatus = (chat: CoffeeChat, now = Date.now()) =>
+  chat.status === "pending" && chat.expiresAt <= now ? "expired" : chat.status;
+
+export const toChatView = (
+  chat: CoffeeChat,
+  viewerProfileID: string,
+  people: Map<string, Person>,
+  config: CoffeeChatConfig
+): ChatView => {
+  const role =
+    chat.requesterProfileID === viewerProfileID ? "requester" : "requestee";
+  const other =
+    role === "requester" ? chat.requesteeProfileID : chat.requesterProfileID;
+  const slot = config.slots.find((s) => s.slotID === chat.slotID);
+  return {
+    id: chat.id,
+    role,
+    otherPerson: people.get(other) ?? null,
+    slotID: chat.slotID,
+    startTime: slot?.startTime,
+    endTime: slot?.endTime,
+    location: slot?.location,
+    note: chat.note,
+    status: effectiveStatus(chat),
+    createdAt: chat.createdAt,
+    expiresAt: chat.expiresAt
+  };
+};
+
+// All of someone's chats for this event, as requester or requestee.
+export const getChatsFor = async (
+  eventKey: EventKey,
+  profileID: string,
+  as: "requester" | "requestee"
+): Promise<CoffeeChat[]> => {
+  const attr = as === "requester" ? "requesterProfileID" : "requesteeProfileID";
+  return queryAll<CoffeeChat>({
+    TableName: table(COFFEE_CHATS_TABLE),
+    IndexName: `${as}-index`,
+    KeyConditionExpression: "#profile = :profile",
+    FilterExpression: "#event = :event",
+    ExpressionAttributeNames: { "#profile": attr, "#event": "eventID;year" },
+    ExpressionAttributeValues: { ":profile": profileID, ":event": eventKey.key }
+  });
 };
