@@ -229,6 +229,39 @@ functions:
             type: COGNITO_USER_POOLS
             authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
 
+  coffeeChatAdminGetChats:
+    handler: admin.getChats
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/admin/chats
+          method: get
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
+  coffeeChatAdminCancelChat:
+    handler: admin.cancelChat
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/admin/chats/{chatID}/cancel
+          method: post
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+                chatID: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
 resources:
   Resources:
     BizCoffeeChats:
