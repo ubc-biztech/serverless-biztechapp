@@ -83,18 +83,20 @@ async function getOtherTours(registrations: Registration[], eventID: string) {
 }
 
 async function checkAccept(tour: EventRecord, registrations: Registration[], ignoreTravelWarning?: boolean) {
-  if (tour.tour?.status === "cancelled") throw reject("TOUR_NOT_OPEN", "This tour was cancelled.");
   if (spotsLeft(tour) === 0) throw reject("TOUR_FULL", "This tour has no spots left.");
 
   const accepted = (await getOtherTours(registrations, tour.id))
     .filter(({ registrationStatus }) => registrationStatus !== WAITLIST)
     .map(other => ({ name: other.tour.ename, gap: minutesBetween(tour, other.tour) }));
 
+  const undated = accepted.find(({ gap }) => Number.isNaN(gap));
+  if (undated) throw reject("INVALID_DATES", `This tour or ${undated.name} is missing a valid start or end date.`);
+
   const overlap = accepted.find(({ gap }) => gap < 0);
   if (overlap) throw reject("TOUR_OVERLAP", `This overlaps with ${overlap.name}.`);
 
   const tight = accepted.find(({ gap }) => gap < TRAVEL_BUFFER_MINUTES);
-  if (tight && !ignoreTravelWarning) {
+  if (tight && ignoreTravelWarning !== true) {
     throw reject("TRAVEL_WARNING", `There are only ${tight.gap} minutes between this and ${tight.name}.`);
   }
 }
@@ -127,6 +129,9 @@ async function changeTourStatus(email: string, change: TourChange, byAdmin = fal
     }
     if (!byAdmin && Date.parse(tour.startDate ?? "") <= Date.now()) {
       throw reject("TOUR_NOT_OPEN", "This tour has already started.");
+    }
+    if (next !== CANCELLED && tour.tour?.status === "cancelled") {
+      throw reject("TOUR_NOT_OPEN", "This tour was cancelled.");
     }
     if (next === WAITLIST) await checkWaitlist(tour, registrations);
     if (next === REGISTERED) await checkAccept(tour, registrations, ignoreTravelWarning);
@@ -178,6 +183,7 @@ const respond = async (run: () => Promise<unknown>) => {
     return helpers.createResponse(200, await run());
   } catch (err) {
     if (err && typeof err === "object" && "statusCode" in err) return err;
+    if (err instanceof SyntaxError) return helpers.createResponse(400, { message: "Request body must be valid JSON." });
     console.error(err);
     return helpers.createResponse(500, { message: "Internal server error" });
   }

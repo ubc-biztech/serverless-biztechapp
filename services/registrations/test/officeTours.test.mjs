@@ -124,7 +124,16 @@ test("tight travel is a warning that execs can skip", async () => {
     registrations: [["ibm", "registered"], ["sap", "waitlist"]],
   });
   assert.equal((await f.admin("sap", "registered")).code, "TRAVEL_WARNING");
+  assert.equal((await f.admin("sap", "registered", { ignoreTravelWarning: "false" })).code, "TRAVEL_WARNING");
   assert.equal((await f.admin("sap", "registered", { ignoreTravelWarning: true })).status, 200);
+});
+
+test("tours without valid dates cannot skip the overlap check", async () => {
+  const f = fixture({
+    tours: { ibm: { startDate: at("10:00"), endDate: at("11:00") }, sap: { startDate: at("10:00"), endDate: "TBD" } },
+    registrations: [["ibm", "registered"], ["sap", "waitlist"]],
+  });
+  assert.equal((await f.admin("sap", "registered")).code, "INVALID_DATES");
 });
 
 test("attendees cannot join closed or started tours, or cancel after the start", async () => {
@@ -142,6 +151,21 @@ test("only accepted people can be checked in", async () => {
   assert.equal((await f.admin("ibm", "checkedIn")).code, "INVALID_STATUS");
   await f.admin("ibm", "registered");
   assert.equal((await f.admin("ibm", "checkedIn")).status, 200);
+});
+
+test("nobody can be accepted or checked in to a cancelled tour", async () => {
+  const f = fixture({
+    tours: { ibm: { tour: { status: "cancelled" } } },
+    registrations: [["ibm", "waitlist"], ["ibm", "registered", alex]],
+  });
+  assert.equal((await f.admin("ibm", "registered")).code, "TOUR_NOT_OPEN");
+  assert.equal((await f.admin("ibm", "checkedIn", { email: alex })).code, "TOUR_NOT_OPEN");
+  assert.equal((await f.admin("ibm", "cancelled", { email: alex })).status, 200);
+});
+
+test("malformed JSON returns a 400", async () => {
+  const f = fixture();
+  assert.equal((await f.handler.put({ requestContext: claims(sam), body: "{" })).statusCode, 400);
 });
 
 test("only confirmed BluePrint attendees can join", async () => {
