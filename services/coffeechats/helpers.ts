@@ -21,6 +21,7 @@ import {
   USER_REGISTRATIONS_TABLE
 } from "../../constants/tables";
 import { REGISTRANT_STATUSES } from "./constants";
+import { notify } from "./notify";
 import type {
   AvailabilityItem,
   Caller,
@@ -221,6 +222,13 @@ export const closePendingInSlot = async (
         })
       );
       closed.push({ ...chat, status, updatedAt: now });
+      await notify(
+        status === "declined"
+          ? (chat.requesterProfileID as string)
+          : (chat.requesteeProfileID as string),
+        status === "declined" ? "REQUEST_DECLINED" : "CHAT_CANCELLED",
+        chat as { id: string }
+      );
     } catch (err) {
       // Already answered or expired in the meantime.
       if (!isConditionalFailure(err)) throw err;
@@ -312,4 +320,31 @@ export const getChatsFor = async (
     ExpressionAttributeNames: { "#profile": attr, "#event": "eventID;year" },
     ExpressionAttributeValues: { ":profile": profileID, ":event": eventKey.key }
   });
+};
+
+export const getChat = async (
+  eventKey: EventKey,
+  chatID: string | undefined
+): Promise<CoffeeChat> => {
+  const { Item } = chatID
+    ? await docClient.send(
+      new GetCommand({ TableName: table(COFFEE_CHATS_TABLE), Key: { id: chatID } })
+    )
+    : { Item: undefined };
+  if (!Item || Item["eventID;year"] !== eventKey.key) {
+    throw fail(404, "CHAT_NOT_FOUND", "Chat not found");
+  }
+  return Item as CoffeeChat;
+};
+
+export const isTransactionCanceled = (err: unknown): boolean =>
+  (err as { name?: string })?.name === "TransactionCanceledException";
+
+// Which item in a TransactWrite failed its condition, by index.
+export const cancellationIndex = (err: unknown): number => {
+  const e = err as { name?: string; CancellationReasons?: { Code?: string }[] };
+  if (e?.name !== "TransactionCanceledException") return -1;
+  return (e.CancellationReasons || []).findIndex(
+    (r) => r.Code === "ConditionalCheckFailed"
+  );
 };
