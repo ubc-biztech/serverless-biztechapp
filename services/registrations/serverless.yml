@@ -61,6 +61,8 @@ provider:
     - Effect: Allow
       Action:
         - dynamodb:GetItem
+        - dynamodb:Scan
+        - dynamodb:UpdateItem
       Resource:
         - "arn:aws:dynamodb:us-west-2:432714361962:table/biztechEvents${self:provider.environment.ENVIRONMENT}"
     - Effect: Allow
@@ -191,6 +193,36 @@ functions:
     events:
       - http:
           path: registrations/massUpdate
+          method: put
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+  tourGet:
+    handler: handlerTours.get
+    events:
+      - http:
+          path: registrations/tours
+          method: get
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+  tourPut:
+    handler: handlerTours.put
+    events:
+      - http:
+          path: registrations/tours
+          method: put
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+  tourAdminPut:
+    handler: handlerTours.putForAdmin
+    events:
+      - http:
+          path: registrations/admin/tours
           method: put
           cors: true
           authorizer:
