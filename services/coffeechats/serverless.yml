@@ -262,6 +262,40 @@ functions:
             type: COGNITO_USER_POOLS
             authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
 
+  coffeeChatAdminUpdateAvailability:
+    handler: admin.updatePersonAvailability
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/admin/people/{profileID}/availability
+          method: put
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+                profileID: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
+  coffeeChatAdminWithdraw:
+    handler: admin.withdrawPerson
+    events:
+      - http:
+          path: coffeechats/{eventID}/{year}/admin/people/{profileID}/withdraw
+          method: post
+          request:
+            parameters:
+              paths:
+                eventID: true
+                year: true
+                profileID: true
+          cors: true
+          authorizer:
+            type: COGNITO_USER_POOLS
+            authorizerId: ${cf:biztechApi-${file(../../serverless.common.yml):provider.stage}.CognitoAuthorizer}
+
 resources:
   Resources:
     BizCoffeeChats:
