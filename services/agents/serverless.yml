@@ -1,0 +1,32 @@
+service: biztechApi-agents
+org: ianmh
+app: biztechapp
+
+frameworkVersion: "^4.0.0"
+
+build:
+  esbuild: false
+
+plugins:
+  - serverless-offline
+  - serverless-esbuild
+
+provider:
+  name: aws
+  stage: ${file(../../serverless.common.yml):provider.stage}
+  runtime: ${file(../../serverless.common.yml):provider.runtime}
+  region: ${file(../../serverless.common.yml):provider.region}
+  environment:
+    ENVIRONMENT: ${file(../../config.${self:provider.stage}.json):ENVIRONMENT}
+    NODE_ENV: ${env:NODE_ENV}
+
+custom: ${file(../../serverless.common.yml):custom}
+
+functions:
+  # TODO: trigger from the inbound SMS SNS topic
+  agentsReceive:
+    handler: handler.receive
+  # TODO: trigger from the SQS FIFO queue, grouped by userId
+  agentsRun:
+    handler: handler.run
+    timeout: 90
