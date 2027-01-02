@@ -3,20 +3,34 @@ import docClient from "../../lib/docClient.js";
 import { protect, Access } from "../../lib/auth";
 import res from "../../lib/responseHelpers";
 import {
+  COFFEE_CHATS_TABLE,
   COFFEE_CHAT_SLOTS_TABLE,
   EVENTS_TABLE
 } from "../../constants/tables";
 import {
+  cancelAccepted,
+  effectiveStatus,
   fail,
+  getChat,
+  getConfig,
   getEventKey,
+  getPeople,
   handle,
   isConditionalFailure,
   parseBody,
   parseSlotRowKey,
   queryAll,
+  setChatStatus,
   table
 } from "./helpers";
-import type { CoffeeChatConfig, Slot } from "./types";
+import { notify } from "./notify";
+import type {
+  AdminChatView,
+  CoffeeChat,
+  CoffeeChatConfig,
+  Person,
+  Slot
+} from "./types";
 
 const validateConfig = (body: Partial<CoffeeChatConfig>): CoffeeChatConfig => {
   if (typeof body.requestsOpen !== "boolean" || !Array.isArray(body.slots)) {
@@ -92,5 +106,80 @@ export const updateConfig = protect(
       throw err;
     }
     return res.ok(config);
+  })
+);
+
+const toAdminView = (
+  chat: CoffeeChat,
+  people: Map<string, Person>,
+  config: CoffeeChatConfig
+): AdminChatView => {
+  const slot = config.slots.find((s) => s.slotID === chat.slotID);
+  return {
+    id: chat.id,
+    status: effectiveStatus(chat),
+    requester: people.get(chat.requesterProfileID) ?? null,
+    requestee: people.get(chat.requesteeProfileID) ?? null,
+    slotID: chat.slotID,
+    startTime: slot?.startTime,
+    endTime: slot?.endTime,
+    location: slot?.location,
+    note: chat.note,
+    createdAt: chat.createdAt,
+    expiresAt: chat.expiresAt,
+    updatedAt: chat.updatedAt
+  };
+};
+
+// Every chat for the event. Demand stats are derived on the frontend.
+export const getChats = protect(
+  Access.ADMIN,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const [config, chats] = await Promise.all([
+      getConfig(eventKey),
+      queryAll<CoffeeChat>({
+        TableName: table(COFFEE_CHATS_TABLE),
+        IndexName: "event-status-index",
+        KeyConditionExpression: "#event = :event",
+        ExpressionAttributeNames: { "#event": "eventID;year" },
+        ExpressionAttributeValues: { ":event": eventKey.key }
+      })
+    ]);
+    chats.sort((a, b) => b.createdAt - a.createdAt);
+    const people = await getPeople(
+      chats.flatMap((c) => [c.requesterProfileID, c.requesteeProfileID])
+    );
+    return res.ok({ chats: chats.map((c) => toAdminView(c, people, config)) });
+  })
+);
+
+// Cancels a pending or accepted chat, even after it starts.
+export const cancelChat = protect(
+  Access.ADMIN,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const [config, chat] = await Promise.all([
+      getConfig(eventKey),
+      getChat(eventKey, event.pathParameters?.chatID)
+    ]);
+    const status = effectiveStatus(chat);
+    let cancelled: CoffeeChat;
+    if (status === "pending") {
+      cancelled = await setChatStatus(chat, "pending", "cancelled");
+    } else if (status === "accepted") {
+      cancelled = await cancelAccepted(eventKey, chat);
+    } else {
+      throw fail(409, "REQUEST_NOT_PENDING", `This chat is already ${status}`);
+    }
+    await Promise.all([
+      notify(chat.requesterProfileID, "CHAT_CANCELLED", cancelled),
+      notify(chat.requesteeProfileID, "CHAT_CANCELLED", cancelled)
+    ]);
+    const people = await getPeople([
+      chat.requesterProfileID,
+      chat.requesteeProfileID
+    ]);
+    return res.ok({ chat: toAdminView(cancelled, people, config) });
   })
 );

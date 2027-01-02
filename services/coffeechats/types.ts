@@ -84,3 +84,9 @@ export type ChatView = {
   createdAt: number;
   expiresAt: number;
 };
+
+export type AdminChatView = Omit<ChatView, "role" | "otherPerson"> & {
+  requester: Person | null;
+  requestee: Person | null;
+  updatedAt: number;
+};
