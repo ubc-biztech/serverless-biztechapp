@@ -1,16 +1,24 @@
-import { GetCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import type { QueryCommandInput } from "@aws-sdk/lib-dynamodb";
 import docClient from "../../lib/docClient.js";
 import res from "../../lib/responseHelpers";
 import type { APIGatewayResponse } from "../../lib/types";
 import type { AuthEvent } from "../../lib/auth";
 import {
+  COFFEE_CHATS_TABLE,
+  COFFEE_CHAT_SLOTS_TABLE,
   EVENTS_TABLE,
   USERS_TABLE,
   USER_REGISTRATIONS_TABLE
 } from "../../constants/tables";
 import { REGISTRANT_STATUSES } from "./constants";
-import type { Caller, CoffeeChatConfig, EventKey } from "./types";
+import type {
+  AvailabilityItem,
+  Caller,
+  CoffeeChatConfig,
+  EventKey,
+  SlotRow
+} from "./types";
 
 export const table = (name: string): string =>
   name + (process.env.ENVIRONMENT || "");
@@ -123,4 +131,88 @@ export const parseSlotRowKey = (
 ): { profileID: string; slotID: string } => {
   const i = sk.indexOf("#");
   return { profileID: sk.slice(0, i), slotID: sk.slice(i + 1) };
+};
+
+export const getSlotRows = (
+  eventKey: EventKey,
+  profileID: string
+): Promise<SlotRow[]> =>
+  queryAll<SlotRow>({
+    TableName: table(COFFEE_CHAT_SLOTS_TABLE),
+    KeyConditionExpression: "#pk = :pk AND begins_with(#sk, :prefix)",
+    ExpressionAttributeNames: { "#pk": "eventID;year", "#sk": "profileID#slotID" },
+    ExpressionAttributeValues: { ":pk": eventKey.key, ":prefix": `${profileID}#` }
+  });
+
+export const buildAvailability = (
+  config: CoffeeChatConfig,
+  rows: SlotRow[]
+): AvailabilityItem[] => {
+  const bySlot = new Map(
+    rows.map((row) => [parseSlotRowKey(row["profileID#slotID"]).slotID, row])
+  );
+  return config.slots.map((slot) => {
+    const row = bySlot.get(slot.slotID);
+    return { ...slot, status: row?.status ?? "none", chatID: row?.chatID };
+  });
+};
+
+// Closes someone's pending chats in a slot they're no longer free for:
+// requests to them are declined, requests from them are cancelled.
+export const closePendingInSlot = async (
+  eventKey: EventKey,
+  profileID: string,
+  slotID: string
+): Promise<Record<string, unknown>[]> => {
+  const byIndex = async (index: string, attr: string) =>
+    queryAll({
+      TableName: table(COFFEE_CHATS_TABLE),
+      IndexName: index,
+      KeyConditionExpression: "#profile = :profile AND slotID = :slot",
+      FilterExpression: "#event = :event AND #status = :pending",
+      ExpressionAttributeNames: {
+        "#profile": attr,
+        "#event": "eventID;year",
+        "#status": "status"
+      },
+      ExpressionAttributeValues: {
+        ":profile": profileID,
+        ":slot": slotID,
+        ":event": eventKey.key,
+        ":pending": "pending"
+      }
+    });
+  const [inbound, outbound] = await Promise.all([
+    byIndex("requestee-index", "requesteeProfileID"),
+    byIndex("requester-index", "requesterProfileID")
+  ]);
+  const toClose = [
+    ...inbound.map((chat) => ({ chat, status: "declined" })),
+    ...outbound.map((chat) => ({ chat, status: "cancelled" }))
+  ];
+  const closed: Record<string, unknown>[] = [];
+  for (const { chat, status } of toClose) {
+    try {
+      const now = Date.now();
+      await docClient.send(
+        new UpdateCommand({
+          TableName: table(COFFEE_CHATS_TABLE),
+          Key: { id: chat.id },
+          UpdateExpression: "SET #status = :status, updatedAt = :now",
+          ConditionExpression: "#status = :pending",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: {
+            ":status": status,
+            ":pending": "pending",
+            ":now": now
+          }
+        })
+      );
+      closed.push({ ...chat, status, updatedAt: now });
+    } catch (err) {
+      // Already answered or expired in the meantime.
+      if (!isConditionalFailure(err)) throw err;
+    }
+  }
+  return closed;
 };
