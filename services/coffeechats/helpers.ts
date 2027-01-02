@@ -2,6 +2,7 @@ import {
   BatchGetCommand,
   GetCommand,
   QueryCommand,
+  TransactWriteCommand,
   UpdateCommand
 } from "@aws-sdk/lib-dynamodb";
 import type {
@@ -347,4 +348,85 @@ export const cancellationIndex = (err: unknown): number => {
   return (e.CancellationReasons || []).findIndex(
     (r) => r.Code === "ConditionalCheckFailed"
   );
+};
+
+// Moves a chat from one status to another, failing with 409 if it changed.
+export const setChatStatus = async (
+  chat: CoffeeChat,
+  from: "pending" | "accepted",
+  to: "declined" | "cancelled"
+): Promise<CoffeeChat> => {
+  const now = Date.now();
+  try {
+    await docClient.send(
+      new UpdateCommand({
+        TableName: table(COFFEE_CHATS_TABLE),
+        Key: { id: chat.id },
+        UpdateExpression: "SET #status = :to, updatedAt = :now",
+        ConditionExpression: "#status = :from",
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: { ":to": to, ":from": from, ":now": now }
+      })
+    );
+  } catch (err) {
+    if (isConditionalFailure(err)) {
+      throw fail(409, "REQUEST_NOT_PENDING", "This chat was already updated");
+    }
+    throw err;
+  }
+  return { ...chat, status: to, updatedAt: now };
+};
+
+// Cancels an accepted chat and frees both people's slot rows.
+export const cancelAccepted = async (
+  eventKey: EventKey,
+  chat: CoffeeChat
+): Promise<CoffeeChat> => {
+  const now = Date.now();
+  const free = (profileID: string) => ({
+    Update: {
+      TableName: table(COFFEE_CHAT_SLOTS_TABLE),
+      Key: {
+        "eventID;year": eventKey.key,
+        "profileID#slotID": slotRowKey(profileID, chat.slotID)
+      },
+      UpdateExpression: "SET #status = :free, updatedAt = :now REMOVE chatID",
+      ConditionExpression: "chatID = :chatID",
+      ExpressionAttributeNames: { "#status": "status" },
+      ExpressionAttributeValues: { ":free": "free", ":chatID": chat.id, ":now": now }
+    }
+  });
+  try {
+    await docClient.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName: table(COFFEE_CHATS_TABLE),
+              Key: { id: chat.id },
+              UpdateExpression: "SET #status = :cancelled, updatedAt = :now",
+              ConditionExpression: "#status = :accepted",
+              ExpressionAttributeNames: { "#status": "status" },
+              ExpressionAttributeValues: {
+                ":cancelled": "cancelled",
+                ":accepted": "accepted",
+                ":now": now
+              }
+            }
+          },
+          free(chat.requesterProfileID),
+          free(chat.requesteeProfileID)
+        ]
+      })
+    );
+  } catch (err) {
+    if (cancellationIndex(err) === 0) {
+      throw fail(409, "REQUEST_NOT_PENDING", "This chat was already updated");
+    }
+    if (isTransactionCanceled(err)) {
+      throw fail(409, "TRY_AGAIN", "Something changed at the same time, try again");
+    }
+    throw err;
+  }
+  return { ...chat, status: "cancelled", updatedAt: now };
 };

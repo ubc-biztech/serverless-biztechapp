@@ -21,6 +21,7 @@ import {
 } from "./constants";
 import {
   batchGet,
+  cancelAccepted,
   cancellationIndex,
   closePendingInSlot,
   effectiveStatus,
@@ -35,6 +36,7 @@ import {
   isTransactionCanceled,
   parseBody,
   queryAll,
+  setChatStatus,
   slotRowKey,
   table,
   toChatView
@@ -281,5 +283,71 @@ export const acceptRequest = protect(
 
     const people = await getPeople([chat.requesterProfileID]);
     return res.ok({ chat: toChatView(accepted, me.profileID, people, config) });
+  })
+);
+
+export const declineRequest = protect(
+  Access.USER,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const me = await getCaller(event, eventKey);
+    const [config, chat] = await Promise.all([
+      getConfig(eventKey),
+      getChat(eventKey, event.pathParameters?.chatID)
+    ]);
+    if (chat.requesteeProfileID !== me.profileID) {
+      throw fail(404, "CHAT_NOT_FOUND", "Chat not found");
+    }
+    const status = effectiveStatus(chat);
+    if (status !== "pending") {
+      throw fail(409, "REQUEST_NOT_PENDING", `This request is already ${status}`);
+    }
+    const declined = await setChatStatus(chat, "pending", "declined");
+    await notify(chat.requesterProfileID, "REQUEST_DECLINED", declined);
+
+    const people = await getPeople([chat.requesterProfileID]);
+    return res.ok({ chat: toChatView(declined, me.profileID, people, config) });
+  })
+);
+
+// Requesters withdraw pending requests; either person can cancel an accepted
+// chat until it starts.
+export const cancelRequest = protect(
+  Access.USER,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const me = await getCaller(event, eventKey);
+    const [config, chat] = await Promise.all([
+      getConfig(eventKey),
+      getChat(eventKey, event.pathParameters?.chatID)
+    ]);
+    const other =
+      chat.requesterProfileID === me.profileID
+        ? chat.requesteeProfileID
+        : chat.requesteeProfileID === me.profileID
+          ? chat.requesterProfileID
+          : null;
+    if (!other) throw fail(404, "CHAT_NOT_FOUND", "Chat not found");
+
+    const status = effectiveStatus(chat);
+    let cancelled: CoffeeChat;
+    if (status === "pending") {
+      if (chat.requesterProfileID !== me.profileID) {
+        throw fail(409, "USE_DECLINE", "Decline the request instead");
+      }
+      cancelled = await setChatStatus(chat, "pending", "cancelled");
+    } else if (status === "accepted") {
+      const slot = config.slots.find((s) => s.slotID === chat.slotID);
+      if (slot && slot.startTime <= Date.now()) {
+        throw fail(409, "CHAT_STARTED", "This chat has already started");
+      }
+      cancelled = await cancelAccepted(eventKey, chat);
+    } else {
+      throw fail(409, "REQUEST_NOT_PENDING", `This chat is already ${status}`);
+    }
+    await notify(other, "CHAT_CANCELLED", cancelled);
+
+    const people = await getPeople([other]);
+    return res.ok({ chat: toChatView(cancelled, me.profileID, people, config) });
   })
 );
