@@ -1,4 +1,8 @@
-import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  GetCommand,
+  PutCommand,
+  TransactWriteCommand
+} from "@aws-sdk/lib-dynamodb";
 import { v4 as uuidv4 } from "uuid";
 import docClient from "../../lib/docClient.js";
 import { protect, Access } from "../../lib/auth";
@@ -17,14 +21,18 @@ import {
 } from "./constants";
 import {
   batchGet,
+  cancellationIndex,
+  closePendingInSlot,
   effectiveStatus,
   fail,
   getCaller,
+  getChat,
   getChatsFor,
   getConfig,
   getEventKey,
   getPeople,
   handle,
+  isTransactionCanceled,
   parseBody,
   queryAll,
   slotRowKey,
@@ -179,5 +187,99 @@ export const getRequests = protect(
     return res.ok({
       requests: chats.map((c) => toChatView(c, me.profileID, people, config))
     });
+  })
+);
+
+// Books both people into the slot. This is the one place double-booking is
+// prevented: the chat and both slot rows change in a single transaction.
+export const acceptRequest = protect(
+  Access.USER,
+  handle(async (event) => {
+    const eventKey = getEventKey(event);
+    const me = await getCaller(event, eventKey);
+    const [config, chat] = await Promise.all([
+      getConfig(eventKey),
+      getChat(eventKey, event.pathParameters?.chatID)
+    ]);
+    if (chat.requesteeProfileID !== me.profileID) {
+      throw fail(404, "CHAT_NOT_FOUND", "Chat not found");
+    }
+    const now = Date.now();
+    const status = effectiveStatus(chat, now);
+    if (status === "expired") {
+      throw fail(409, "REQUEST_EXPIRED", "This request has expired");
+    }
+    if (status !== "pending") {
+      throw fail(409, "REQUEST_NOT_PENDING", `This request is already ${status}`);
+    }
+
+    const book = (profileID: string) => ({
+      Update: {
+        TableName: table(COFFEE_CHAT_SLOTS_TABLE),
+        Key: {
+          "eventID;year": eventKey.key,
+          "profileID#slotID": slotRowKey(profileID, chat.slotID)
+        },
+        UpdateExpression: "SET #status = :booked, chatID = :chatID, updatedAt = :now",
+        ConditionExpression: "#status = :free",
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: {
+          ":booked": "booked",
+          ":free": "free",
+          ":chatID": chat.id,
+          ":now": now
+        }
+      }
+    });
+    try {
+      await docClient.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: table(COFFEE_CHATS_TABLE),
+                Key: { id: chat.id },
+                UpdateExpression: "SET #status = :accepted, updatedAt = :now",
+                ConditionExpression: "#status = :pending AND expiresAt > :now",
+                ExpressionAttributeNames: { "#status": "status" },
+                ExpressionAttributeValues: {
+                  ":accepted": "accepted",
+                  ":pending": "pending",
+                  ":now": now
+                }
+              }
+            },
+            book(chat.requesterProfileID),
+            book(chat.requesteeProfileID)
+          ]
+        })
+      );
+    } catch (err) {
+      const failed = cancellationIndex(err);
+      if (failed === 0) {
+        throw fail(409, "REQUEST_NOT_PENDING", "This request was already answered or expired");
+      }
+      if (failed === 1) {
+        throw fail(409, "REQUESTER_BOOKED", "They're no longer free in this slot");
+      }
+      if (failed === 2) {
+        throw fail(409, "YOU_ARE_BOOKED", "You're no longer free in this slot");
+      }
+      if (isTransactionCanceled(err)) {
+        throw fail(409, "TRY_AGAIN", "Something changed at the same time, try again");
+      }
+      throw err;
+    }
+
+    const accepted: CoffeeChat = { ...chat, status: "accepted", updatedAt: now };
+    await notify(chat.requesterProfileID, "REQUEST_ACCEPTED", accepted);
+    // Neither person is free in this slot any more.
+    await Promise.all([
+      closePendingInSlot(eventKey, chat.requesterProfileID, chat.slotID),
+      closePendingInSlot(eventKey, chat.requesteeProfileID, chat.slotID)
+    ]);
+
+    const people = await getPeople([chat.requesterProfileID]);
+    return res.ok({ chat: toChatView(accepted, me.profileID, people, config) });
   })
 );
