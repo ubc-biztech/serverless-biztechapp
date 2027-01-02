@@ -48,3 +48,39 @@ export type Person = {
 };
 
 export type DirectoryPerson = Person & { freeSlotIDs: string[] };
+
+export type ChatStatus =
+  | "pending"
+  | "accepted"
+  | "declined"
+  | "expired"
+  | "cancelled";
+
+export type CoffeeChat = {
+  id: string;
+  "eventID;year": string;
+  requesterProfileID: string;
+  requesteeProfileID: string;
+  slotID: string;
+  note?: string;
+  status: ChatStatus;
+  createdAt: number;
+  // min(createdAt + EXPIRY_MINUTES, slot start)
+  expiresAt: number;
+  updatedAt: number;
+};
+
+// A chat from one participant's point of view.
+export type ChatView = {
+  id: string;
+  role: "requester" | "requestee";
+  otherPerson: Person | null;
+  slotID: string;
+  startTime?: number;
+  endTime?: number;
+  location?: string;
+  note?: string;
+  status: ChatStatus;
+  createdAt: number;
+  expiresAt: number;
+};
