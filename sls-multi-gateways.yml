@@ -65,6 +65,9 @@ services:
   - srvName: bots
     srvPath: bots
     srvSource: services/bots
+  - srvName: coffeechats
+    srvPath: coffeechats
+    srvSource: services/coffeechats
   - srvName: btx
     srvPath: btx
     srvSource: services/btx
